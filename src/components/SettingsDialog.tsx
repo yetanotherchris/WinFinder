@@ -118,6 +118,13 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     });
   };
 
+  const toggleKeepRunningInBackground = () => {
+    onChange({
+      ...settings,
+      keepRunningInBackground: !settings.keepRunningInBackground,
+    });
+  };
+
   const toggleSidebarItem = (key: keyof SidebarVisibilitySettings) => {
     onChange({
       ...settings,
@@ -373,6 +380,30 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   aria-describedby="setting-win-controls-desc"
                   className={`macos-switch ${settings.useWindowsWindowControls ? "is-on" : ""}`}
                   onClick={toggleWindowsControls}
+                >
+                  <span className="macos-switch-thumb" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="settings-row-divider" />
+
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <span id="setting-background-label" className="settings-row-title">
+                    Keep in system tray
+                  </span>
+                  <span id="setting-background-desc" className="settings-row-desc">
+                    Hide to the system tray on close so WinFinder stays a single instance and reopens faster. Right-click the tray icon to quit.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(settings.keepRunningInBackground)}
+                  aria-labelledby="setting-background-label"
+                  aria-describedby="setting-background-desc"
+                  className={`macos-switch ${settings.keepRunningInBackground ? "is-on" : ""}`}
+                  onClick={toggleKeepRunningInBackground}
                 >
                   <span className="macos-switch-thumb" aria-hidden="true" />
                 </button>

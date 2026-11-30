@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager};
 
 const TRACKED_PANELS: &[&str] = &["recents", "desktop", "documents", "downloads", "home"];
@@ -231,6 +233,8 @@ pub struct AppSettings {
     pub theme: String,
     #[serde(default)]
     pub use_beige_app_icon: bool,
+    #[serde(default)]
+    pub keep_running_in_background: bool,
 }
 
 impl Default for AppSettings {
@@ -241,6 +245,7 @@ impl Default for AppSettings {
             use_everything_cli: None,
             theme: default_theme(),
             use_beige_app_icon: false,
+            keep_running_in_background: false,
         }
     }
 }
@@ -380,6 +385,102 @@ fn write_beige_icon_ico(rgba: &[u8], width: u32, height: u32) -> Option<PathBuf>
     }
     fs::write(&ico_path, ico_bytes).ok()?;
     Some(ico_path)
+}
+
+fn build_app_icon_image(use_beige: bool) -> Option<tauri::image::Image<'static>> {
+    let (mut rgba, width, height) = decode_png_rgba(APP_ICON_PNG).ok()?;
+    if use_beige {
+        recolor_icon_to_explorer_beige(&mut rgba, width, height);
+    }
+    Some(tauri::image::Image::new_owned(rgba, width, height))
+}
+
+const TRAY_ID: &str = "winfinder-tray";
+
+fn reveal_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let was_hidden = !window.is_visible().unwrap_or(true);
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
+        let _ = window.show();
+        let _ = window.set_focus();
+        if was_hidden {
+            let _ = app.emit("window-revealed", ());
+        }
+    }
+}
+
+fn exit_application(app: &tauri::AppHandle) {
+    let quit_flag = app.state::<AppQuitFlag>();
+    quit_flag.0.store(true, Ordering::Release);
+    let store = app.state::<Arc<AppStateStore>>();
+    if let Some(window) = app.get_webview_window("main") {
+        capture_window_bounds(&window, &store);
+    }
+    store.save_now();
+    let watcher = app.state::<Arc<DirWatcherManager>>();
+    watcher.stop();
+    let _ = app.remove_tray_by_id(TRAY_ID);
+    app.exit(0);
+}
+
+fn sync_tray_icon(app: &tauri::AppHandle, enabled: bool, use_beige: bool) {
+    if !enabled {
+        let _ = app.remove_tray_by_id(TRAY_ID);
+        return;
+    }
+
+    if let Some(existing) = app.tray_by_id(TRAY_ID) {
+        if let Some(icon) = build_app_icon_image(use_beige) {
+            let _ = existing.set_icon(Some(icon));
+        }
+        return;
+    }
+
+    let Ok(open_item) = MenuItem::with_id(app, "tray_open", "Open WinFinder", true, None::<&str>)
+    else {
+        return;
+    };
+    let Ok(quit_item) = MenuItem::with_id(app, "tray_quit", "Quit WinFinder", true, None::<&str>)
+    else {
+        return;
+    };
+    let Ok(menu) = Menu::with_items(app, &[&open_item, &quit_item]) else {
+        return;
+    };
+
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip("WinFinder")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray_open" => reveal_main_window(app),
+            "tray_quit" => exit_application(app),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                reveal_main_window(tray.app_handle());
+            }
+            _ => {}
+        });
+
+    if let Some(icon) = build_app_icon_image(use_beige) {
+        builder = builder.icon(icon);
+    } else if let Some(default_icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(default_icon);
+    }
+
+    let _ = builder.build(app);
 }
 
 fn apply_app_icon(window: &tauri::WebviewWindow, use_beige: bool, sync_shortcuts: bool) {
@@ -4487,15 +4588,47 @@ async fn share_with_os(window: tauri::Window, path: String) -> Result<(), String
 
 struct InitialPath(Option<String>);
 
-fn resolve_initial_path_from_args<I, S>(args: I) -> Option<String>
+fn resolve_path_from_args_in_dir<I, S>(args: I, cwd: Option<&Path>) -> Option<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
     let raw = cli::extract_cli_path_arg(args)?;
     let home = dirs::home_dir();
+    cli::resolve_cli_path_with(&raw, home.as_deref(), cwd)
+}
+
+fn resolve_initial_path_from_args<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let cwd = std::env::current_dir().ok();
-    cli::resolve_cli_path_with(&raw, home.as_deref(), cwd.as_deref())
+    resolve_path_from_args_in_dir(args, cwd.as_deref())
+}
+
+struct AppQuitFlag(AtomicBool);
+
+fn capture_window_bounds(window: &tauri::WebviewWindow, store: &AppStateStore) {
+    if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let maximized = window.is_maximized().unwrap_or(false);
+    if let Ok(size) = window.inner_size() {
+        if size.width > 0 && size.height > 0 {
+            store.update_window_size(size.width, size.height, maximized);
+        }
+    }
+    if !maximized {
+        if let Ok(pos) = window.outer_position() {
+            store.update_window_position(pos.x, pos.y);
+        }
+    }
+}
+
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    exit_application(&app);
 }
 
 #[tauri::command]
@@ -4730,10 +4863,12 @@ fn save_settings(
     store: tauri::State<'_, Arc<AppStateStore>>,
 ) {
     let use_beige = settings.use_beige_app_icon;
+    let keep_in_bg = settings.keep_running_in_background;
     store.update_settings(settings);
     if let Some(window) = app.get_webview_window("main") {
         apply_app_icon(&window, use_beige, true);
     }
+    sync_tray_icon(&app, keep_in_bg, use_beige);
 }
 
 struct DirWatcherManager {
@@ -5014,10 +5149,25 @@ pub fn run() {
     let window_ready_for_events = Arc::clone(&window_ready);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            let cwd_path = if cwd.trim().is_empty() {
+                None
+            } else {
+                Some(Path::new(&cwd))
+            };
+            let target_path = resolve_path_from_args_in_dir(args.iter().skip(1), cwd_path);
+
+            reveal_main_window(app);
+
+            if let Some(path) = target_path {
+                let _ = app.emit("open-path", path);
+            }
+        }))
         .manage(apps_cache)
         .manage(Arc::clone(&state_store))
         .manage(Arc::clone(&dir_watcher))
         .manage(initial_path)
+        .manage(AppQuitFlag(AtomicBool::new(false)))
         .setup(move |app| {
             apps_cache_for_setup.start_preload(Some(app.handle().clone()));
             if let Some(window) = app.get_webview_window("main") {
@@ -5043,6 +5193,11 @@ pub fn run() {
                 if snapshot.settings.use_beige_app_icon {
                     apply_app_icon(&window, true, true);
                 }
+                sync_tray_icon(
+                    app.handle(),
+                    snapshot.settings.keep_running_in_background,
+                    snapshot.settings.use_beige_app_icon,
+                );
             }
             window_ready_for_setup.store(true, Ordering::Release);
             Ok(())
@@ -5078,9 +5233,10 @@ pub fn run() {
                         store.update_window_position(pos.x, pos.y);
                     }
                 }
-                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
-                    // Capture current bounds if window state was never recorded yet
-                    if !window.is_minimized().unwrap_or(false) {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    // Capture current bounds if window is visible and not minimized
+                    if window.is_visible().unwrap_or(true) && !window.is_minimized().unwrap_or(false)
+                    {
                         let maximized = window.is_maximized().unwrap_or(false);
                         if let Ok(size) = window.inner_size() {
                             if size.width > 0 && size.height > 0 {
@@ -5093,6 +5249,19 @@ pub fn run() {
                             }
                         }
                     }
+                    store.save_now();
+                    let watcher = window.state::<Arc<DirWatcherManager>>();
+                    watcher.stop();
+
+                    let quit_flag = window.state::<AppQuitFlag>();
+                    if !quit_flag.0.load(Ordering::Acquire)
+                        && store.snapshot().settings.keep_running_in_background
+                    {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+                tauri::WindowEvent::Destroyed => {
                     store.save_now();
                     let watcher = window.state::<Arc<DirWatcherManager>>();
                     watcher.stop();
@@ -5130,7 +5299,8 @@ pub fn run() {
             validate_favorite_dirs,
             unlock_bitlocker_drive,
             empty_trash,
-            read_file_preview
+            read_file_preview,
+            quit_app
         ])
         .run(tauri::generate_context!())
         .expect("error while running WinFinder");
@@ -5985,11 +6155,13 @@ mod tests {
         let legacy: PersistedAppState =
             serde_json::from_str(r#"{"activePanel":"home","panels":{}}"#).unwrap();
         assert!(!legacy.settings.use_beige_app_icon);
+        assert!(!legacy.settings.keep_running_in_background);
         let toggled: PersistedAppState = serde_json::from_str(
-            r#"{"activePanel":"home","panels":{},"settings":{"useBeigeAppIcon":true}}"#,
+            r#"{"activePanel":"home","panels":{},"settings":{"useBeigeAppIcon":true,"keepRunningInBackground":true}}"#,
         )
         .unwrap();
         assert!(toggled.settings.use_beige_app_icon);
+        assert!(toggled.settings.keep_running_in_background);
     }
 
     #[test]
