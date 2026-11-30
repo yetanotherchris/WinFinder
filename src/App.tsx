@@ -74,6 +74,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   useEverythingCli: null,
   theme: "light",
   useBeigeAppIcon: false,
+  keepRunningInBackground: false,
 };
 
 const DEFAULT_VIEW_MODE: ViewMode = "icons";
@@ -151,6 +152,7 @@ function loadBrowserSettings(): AppSettings {
           : null,
       theme: normalizeTheme(parsed?.theme),
       useBeigeAppIcon: Boolean(parsed?.useBeigeAppIcon),
+      keepRunningInBackground: Boolean(parsed?.keepRunningInBackground),
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -1215,6 +1217,9 @@ export const App: React.FC = () => {
                 : null,
             theme: normalizeTheme(persisted?.settings?.theme),
             useBeigeAppIcon: Boolean(persisted?.settings?.useBeigeAppIcon),
+            keepRunningInBackground: Boolean(
+              persisted?.settings?.keepRunningInBackground
+            ),
           }
         : loadBrowserSettings();
       setSettings(initialSettings);
@@ -3025,6 +3030,97 @@ export const App: React.FC = () => {
       if (unlisten) unlisten();
     };
   }, [updateTab]);
+
+  // Handle single-instance open-path and window-revealed events from Rust
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    let unlistenOpenPath: (() => void) | null = null;
+    let unlistenRevealed: (() => void) | null = null;
+
+    void listen<string>("open-path", (event) => {
+      if (cancelled) return;
+      const targetPath = event.payload?.trim();
+      if (!targetPath) return;
+      const matchedPanel = matchPanelForPath(
+        targetPath,
+        locations,
+        customFavoritesRef.current
+      );
+      void navigateTo(targetPath, matchedPanel);
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenOpenPath = fn;
+        }
+      })
+      .catch(() => {
+        // Ignore if event listener is unavailable
+      });
+
+    void listen("window-revealed", () => {
+      if (cancelled) return;
+      const current = listingRef.current;
+      if (!current || current.currentPath.startsWith("virtual://")) {
+        return;
+      }
+      const activePath = current.currentPath;
+      void invoke("watch_directory", { path: activePath });
+      invalidateCachedDirectory(activePath);
+      const tabId = activeTabIdRef.current;
+      const includeHidden = showHiddenRef.current;
+      void invoke<DirectoryListing>("list_directory", {
+        path: activePath,
+        showHidden: includeHidden,
+      })
+        .then((fresh) => {
+          if (cancelled) return;
+          setCachedDirectory(fresh.currentPath, includeHidden, fresh);
+          if (
+            listingRef.current &&
+            normalizePathKey(listingRef.current.currentPath) ===
+              normalizePathKey(fresh.currentPath) &&
+            !listingsEqual(listingRef.current, fresh)
+          ) {
+            updateTab(tabId, (prev) => {
+              const prevSelKey = prev.selectedEntry
+                ? normalizePathKey(prev.selectedEntry.path)
+                : null;
+              const preservedSel = prevSelKey
+                ? (fresh.entries.find((e) => normalizePathKey(e.path) === prevSelKey) ?? null)
+                : null;
+              return {
+                ...prev,
+                listing: fresh,
+                selectedEntry: preservedSel,
+              };
+            });
+            setRefreshSeq((n) => n + 1);
+          }
+        })
+        .catch(() => {
+          // Ignore transient read errors
+        });
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenRevealed = fn;
+        }
+      })
+      .catch(() => {
+        // Ignore if event listener is unavailable
+      });
+
+    return () => {
+      cancelled = true;
+      if (unlistenOpenPath) unlistenOpenPath();
+      if (unlistenRevealed) unlistenRevealed();
+    };
+  }, [locations, navigateTo, updateTab]);
 
   // Keyboard support: Ctrl/Cmd+C/V copy & paste; Delete to Trash; Ctrl/Cmd+F opens search; Ctrl/Cmd+Shift+G opens Go to Path; Ctrl+, opens Settings; Backspace or Alt+Left goes back; dialog Escape/Enter handling
   useEffect(() => {

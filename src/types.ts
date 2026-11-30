@@ -115,6 +115,7 @@ export interface AppSettings {
   useEverythingCli?: boolean | null;
   theme: ThemeMode;
   useBeigeAppIcon: boolean;
+  keepRunningInBackground: boolean;
 }
 
 export interface PersistedAppState {
