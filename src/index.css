@@ -2482,6 +2482,10 @@ body.is-dragging-folder-blocked * {
   gap: 16px;
 }
 
+.settings-row-sub {
+  padding-left: 24px;
+}
+
 .settings-row-text {
   display: flex;
   flex-direction: column;

@@ -119,9 +119,22 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   };
 
   const toggleKeepRunningInBackground = () => {
+    const nextKeep = !settings.keepRunningInBackground;
     onChange({
       ...settings,
-      keepRunningInBackground: !settings.keepRunningInBackground,
+      keepRunningInBackground: nextKeep,
+      launchOnStartup: nextKeep ? settings.launchOnStartup : false,
+    });
+  };
+
+  const launchOnStartupEnabled =
+    Boolean(settings.keepRunningInBackground) && Boolean(settings.launchOnStartup);
+
+  const toggleLaunchOnStartup = () => {
+    if (!settings.keepRunningInBackground) return;
+    onChange({
+      ...settings,
+      launchOnStartup: !launchOnStartupEnabled,
     });
   };
 
@@ -404,6 +417,44 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   aria-describedby="setting-background-desc"
                   className={`macos-switch ${settings.keepRunningInBackground ? "is-on" : ""}`}
                   onClick={toggleKeepRunningInBackground}
+                >
+                  <span className="macos-switch-thumb" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="settings-row-divider" />
+
+              <div
+                className={`settings-row settings-row-sub ${
+                  !settings.keepRunningInBackground ? "is-disabled" : ""
+                }`}
+              >
+                <div className="settings-row-text">
+                  <span id="setting-startup-label" className="settings-row-title">
+                    Launch in background at startup
+                  </span>
+                  <span id="setting-startup-desc" className="settings-row-desc">
+                    Start WinFinder hidden in the system tray when you sign in so the very first launch opens immediately.
+                  </span>
+                  {!settings.keepRunningInBackground && (
+                    <span id="setting-startup-note" className="settings-row-note">
+                      Enable &ldquo;Keep in system tray&rdquo; first — startup launch only runs hidden in the background to pre-warm your first open.
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  disabled={!settings.keepRunningInBackground}
+                  aria-checked={launchOnStartupEnabled}
+                  aria-labelledby="setting-startup-label"
+                  aria-describedby={
+                    !settings.keepRunningInBackground
+                      ? "setting-startup-desc setting-startup-note"
+                      : "setting-startup-desc"
+                  }
+                  className={`macos-switch ${launchOnStartupEnabled ? "is-on" : ""}`}
+                  onClick={toggleLaunchOnStartup}
                 >
                   <span className="macos-switch-thumb" aria-hidden="true" />
                 </button>

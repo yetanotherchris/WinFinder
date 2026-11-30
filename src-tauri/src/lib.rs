@@ -235,6 +235,8 @@ pub struct AppSettings {
     pub use_beige_app_icon: bool,
     #[serde(default)]
     pub keep_running_in_background: bool,
+    #[serde(default)]
+    pub launch_on_startup: bool,
 }
 
 impl Default for AppSettings {
@@ -246,6 +248,7 @@ impl Default for AppSettings {
             theme: default_theme(),
             use_beige_app_icon: false,
             keep_running_in_background: false,
+            launch_on_startup: false,
         }
     }
 }
@@ -483,6 +486,122 @@ fn sync_tray_icon(app: &tauri::AppHandle, enabled: bool, use_beige: bool) {
     let _ = builder.build(app);
 }
 
+fn resolve_startup_exe_path_from(exe: PathBuf) -> PathBuf {
+    let cleaned = cli::strip_verbatim_prefix(exe);
+    #[cfg(target_os = "windows")]
+    {
+        if let (Some(exe_name), Some(version_dir)) = (cleaned.file_name(), cleaned.parent()) {
+            if let Some(app_dir) = version_dir.parent() {
+                if app_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.eq_ignore_ascii_case("winfinder"))
+                    .unwrap_or(false)
+                {
+                    if let Some(apps_dir) = app_dir.parent() {
+                        if apps_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.eq_ignore_ascii_case("apps"))
+                            .unwrap_or(false)
+                        {
+                            let current_candidate = app_dir.join("current").join(exe_name);
+                            if current_candidate.is_file() {
+                                return current_candidate;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cleaned
+}
+
+fn sync_launch_on_startup(enabled: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        let command_line = if enabled {
+            std::env::current_exe().ok().map(|exe| {
+                let resolved = resolve_startup_exe_path_from(exe);
+                format!("\"{}\" {}", resolved.display(), cli::BACKGROUND_FLAG)
+            })
+        } else {
+            None
+        };
+        win_shell::sync_launch_on_startup(enabled, command_line.as_deref());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let agents_dir = home.join("Library").join("LaunchAgents");
+        let plist_path = agents_dir.join("com.winfinder.app.plist");
+        if !enabled {
+            let _ = fs::remove_file(&plist_path);
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let resolved = resolve_startup_exe_path_from(exe);
+        let escaped_exe = resolved
+            .to_string_lossy()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+  <key>Label</key>\n\
+  <string>com.winfinder.app</string>\n\
+  <key>ProgramArguments</key>\n\
+  <array>\n\
+    <string>{}</string>\n\
+    <string>{}</string>\n\
+  </array>\n\
+  <key>RunAtLoad</key>\n\
+  <true/>\n\
+</dict>\n\
+</plist>\n",
+            escaped_exe,
+            cli::BACKGROUND_FLAG
+        );
+        if fs::create_dir_all(&agents_dir).is_ok() {
+            let _ = fs::write(&plist_path, plist);
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let Some(config_dir) = dirs::config_dir() else {
+            return;
+        };
+        let autostart_dir = config_dir.join("autostart");
+        let desktop_path = autostart_dir.join("winfinder.desktop");
+        if !enabled {
+            let _ = fs::remove_file(&desktop_path);
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let resolved = resolve_startup_exe_path_from(exe);
+        let desktop = format!(
+            "[Desktop Entry]\nType=Application\nName=WinFinder\nExec=\"{}\" {}\nX-GNOME-Autostart-enabled=true\n",
+            resolved.display(),
+            cli::BACKGROUND_FLAG
+        );
+        if fs::create_dir_all(&autostart_dir).is_ok() {
+            let _ = fs::write(&desktop_path, desktop);
+        }
+    }
+}
+
 fn apply_app_icon(window: &tauri::WebviewWindow, use_beige: bool, sync_shortcuts: bool) {
     if let Ok((mut rgba, width, height)) = decode_png_rgba(APP_ICON_PNG) {
         if use_beige {
@@ -624,6 +743,9 @@ impl PersistedAppState {
         }
         self.panels = sanitized_panels;
         self.settings.theme = sanitize_theme(&self.settings.theme);
+        if !self.settings.keep_running_in_background {
+            self.settings.launch_on_startup = false;
+        }
     }
 }
 
@@ -816,6 +938,9 @@ impl AppStateStore {
 
     fn update_settings(&self, mut settings: AppSettings) {
         settings.theme = sanitize_theme(&settings.theme);
+        if !settings.keep_running_in_background {
+            settings.launch_on_startup = false;
+        }
         let mut guard = self.state.lock().unwrap();
         guard.settings = settings;
         drop(guard);
@@ -1481,6 +1606,10 @@ mod win_shell {
         GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
     };
     use windows::Win32::System::Ole::CF_HDROP;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
     use windows::Win32::System::Threading::{
         CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
     };
@@ -2110,6 +2239,60 @@ mod win_shell {
                 let _ = store.SetValue(&PKEY_APPUSERMODEL_RELAUNCH_COMMAND, &pv_cmd);
                 let pv_name = PROPVARIANT::from("WinFinder");
                 let _ = store.SetValue(&PKEY_APPUSERMODEL_RELAUNCH_DISPLAY_NAME_RESOURCE, &pv_name);
+            }
+        }
+    }
+
+    pub(super) fn sync_launch_on_startup(enabled: bool, command_line: Option<&str>) {
+        const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+        const VALUE_NAME: &str = "WinFinder";
+        let subkey_wide: Vec<u16> = RUN_SUBKEY.encode_utf16().chain(Some(0)).collect();
+        let value_name_wide: Vec<u16> = VALUE_NAME.encode_utf16().chain(Some(0)).collect();
+
+        unsafe {
+            let mut hkey = HKEY::default();
+            if enabled {
+                let Some(cmd) = command_line else {
+                    return;
+                };
+                if RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(subkey_wide.as_ptr()),
+                    None,
+                    PCWSTR::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    None,
+                    &mut hkey,
+                    None,
+                )
+                .is_ok()
+                {
+                    let data_wide: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
+                    let data_bytes: &[u8] = std::slice::from_raw_parts(
+                        data_wide.as_ptr() as *const u8,
+                        data_wide.len() * std::mem::size_of::<u16>(),
+                    );
+                    let _ = RegSetValueExW(
+                        hkey,
+                        PCWSTR(value_name_wide.as_ptr()),
+                        None,
+                        REG_SZ,
+                        Some(data_bytes),
+                    );
+                    let _ = RegCloseKey(hkey);
+                }
+            } else if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_wide.as_ptr()),
+                None,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+            .is_ok()
+            {
+                let _ = RegDeleteValueW(hkey, PCWSTR(value_name_wide.as_ptr()));
+                let _ = RegCloseKey(hkey);
             }
         }
     }
@@ -4864,11 +5047,13 @@ fn save_settings(
 ) {
     let use_beige = settings.use_beige_app_icon;
     let keep_in_bg = settings.keep_running_in_background;
+    let launch_on_startup = keep_in_bg && settings.launch_on_startup;
     store.update_settings(settings);
     if let Some(window) = app.get_webview_window("main") {
         apply_app_icon(&window, use_beige, true);
     }
     sync_tray_icon(&app, keep_in_bg, use_beige);
+    sync_launch_on_startup(launch_on_startup);
 }
 
 struct DirWatcherManager {
@@ -5028,6 +5213,12 @@ fn watch_directory(
     path: Option<String>,
     watcher: tauri::State<'_, Arc<DirWatcherManager>>,
 ) {
+    if let Some(window) = app.get_webview_window("main") {
+        if !window.is_visible().unwrap_or(true) {
+            watcher.stop();
+            return;
+        }
+    }
     watcher.watch(app, path);
 }
 
@@ -5143,7 +5334,10 @@ pub fn run() {
     let apps_cache_for_setup = Arc::clone(&apps_cache);
     let state_store = AppStateStore::load();
     let dir_watcher = Arc::new(DirWatcherManager::new());
-    let initial_path = InitialPath(resolve_initial_path_from_args(std::env::args().skip(1)));
+    let launch_in_background = cli::has_background_flag(std::env::args().skip(1));
+    let initial_path_value = resolve_initial_path_from_args(std::env::args().skip(1));
+    let has_initial_path = initial_path_value.is_some();
+    let initial_path = InitialPath(initial_path_value);
     let window_ready = Arc::new(AtomicBool::new(false));
     let window_ready_for_setup = Arc::clone(&window_ready);
     let window_ready_for_events = Arc::clone(&window_ready);
@@ -5156,6 +5350,10 @@ pub fn run() {
                 Some(Path::new(&cwd))
             };
             let target_path = resolve_path_from_args_in_dir(args.iter().skip(1), cwd_path);
+            let is_background_launch = cli::has_background_flag(args.iter().skip(1));
+            if is_background_launch && target_path.is_none() {
+                return;
+            }
 
             reveal_main_window(app);
 
@@ -5188,8 +5386,13 @@ pub fn run() {
                         );
                     }
                 }
-                let _ = window.show();
-                let _ = window.set_focus();
+                let start_hidden = launch_in_background
+                    && snapshot.settings.keep_running_in_background
+                    && !has_initial_path;
+                if !start_hidden {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
                 if snapshot.settings.use_beige_app_icon {
                     apply_app_icon(&window, true, true);
                 }
@@ -5197,6 +5400,10 @@ pub fn run() {
                     app.handle(),
                     snapshot.settings.keep_running_in_background,
                     snapshot.settings.use_beige_app_icon,
+                );
+                sync_launch_on_startup(
+                    snapshot.settings.keep_running_in_background
+                        && snapshot.settings.launch_on_startup,
                 );
             }
             window_ready_for_setup.store(true, Ordering::Release);
@@ -6156,12 +6363,23 @@ mod tests {
             serde_json::from_str(r#"{"activePanel":"home","panels":{}}"#).unwrap();
         assert!(!legacy.settings.use_beige_app_icon);
         assert!(!legacy.settings.keep_running_in_background);
+        assert!(!legacy.settings.launch_on_startup);
         let toggled: PersistedAppState = serde_json::from_str(
-            r#"{"activePanel":"home","panels":{},"settings":{"useBeigeAppIcon":true,"keepRunningInBackground":true}}"#,
+            r#"{"activePanel":"home","panels":{},"settings":{"useBeigeAppIcon":true,"keepRunningInBackground":true,"launchOnStartup":true}}"#,
         )
         .unwrap();
         assert!(toggled.settings.use_beige_app_icon);
         assert!(toggled.settings.keep_running_in_background);
+        assert!(toggled.settings.launch_on_startup);
+
+        // launchOnStartup must be coerced to false when keepRunningInBackground is false
+        let mut invalid: PersistedAppState = serde_json::from_str(
+            r#"{"activePanel":"home","panels":{},"settings":{"keepRunningInBackground":false,"launchOnStartup":true}}"#,
+        )
+        .unwrap();
+        invalid.sanitize();
+        assert!(!invalid.settings.keep_running_in_background);
+        assert!(!invalid.settings.launch_on_startup);
     }
 
     #[test]
