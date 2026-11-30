@@ -116,6 +116,7 @@ export interface AppSettings {
   theme: ThemeMode;
   useBeigeAppIcon: boolean;
   keepRunningInBackground: boolean;
+  launchOnStartup: boolean;
 }
 
 export interface PersistedAppState {

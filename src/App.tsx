@@ -75,6 +75,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   theme: "light",
   useBeigeAppIcon: false,
   keepRunningInBackground: false,
+  launchOnStartup: false,
 };
 
 const DEFAULT_VIEW_MODE: ViewMode = "icons";
@@ -153,6 +154,8 @@ function loadBrowserSettings(): AppSettings {
       theme: normalizeTheme(parsed?.theme),
       useBeigeAppIcon: Boolean(parsed?.useBeigeAppIcon),
       keepRunningInBackground: Boolean(parsed?.keepRunningInBackground),
+      launchOnStartup:
+        Boolean(parsed?.keepRunningInBackground) && Boolean(parsed?.launchOnStartup),
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -1220,6 +1223,9 @@ export const App: React.FC = () => {
             keepRunningInBackground: Boolean(
               persisted?.settings?.keepRunningInBackground
             ),
+            launchOnStartup:
+              Boolean(persisted?.settings?.keepRunningInBackground) &&
+              Boolean(persisted?.settings?.launchOnStartup),
           }
         : loadBrowserSettings();
       setSettings(initialSettings);

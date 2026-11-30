@@ -1,6 +1,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const BACKGROUND_FLAG: &str = "--background";
+
+pub fn has_background_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter()
+        .any(|arg| arg.as_ref().trim().eq_ignore_ascii_case(BACKGROUND_FLAG))
+}
+
 pub fn extract_cli_path_arg<I, S>(args: I) -> Option<String>
 where
     I: IntoIterator<Item = S>,
@@ -108,6 +119,14 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn has_background_flag_detects_flag() {
+        assert!(!has_background_flag::<_, &str>([]));
+        assert!(!has_background_flag(["--debug", "~/Documents"]));
+        assert!(has_background_flag(["--background"]));
+        assert!(has_background_flag([" --BACKGROUND ", "~/Documents"]));
     }
 
     #[test]
