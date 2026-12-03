@@ -23,6 +23,8 @@ import {
   Terminal,
   Copy,
   FolderOpen,
+  Link,
+  ExternalLink,
 } from "lucide-react";
 import type {
   BitlockerNotice,
@@ -74,7 +76,8 @@ interface MainViewProps {
   entries: FileEntry[];
   breadcrumbs: BreadcrumbItem[];
   homePath: string;
-  selectedPath: string | null;
+  selectedEntries: FileEntry[];
+  selectionAnchorPath: string | null;
   viewMode: ViewMode;
   sortConfig: SortConfig;
   showHidden: boolean;
@@ -86,10 +89,16 @@ interface MainViewProps {
   error: string | null;
   emptyMessage: string | null;
   onSelect: (entry: FileEntry | null) => void;
+  onSelectEntries: (entries: FileEntry[], anchorPath?: string | null) => void;
   onOpenFolder: (path: string) => void;
   onOpenFolderInNewTab?: (path: string) => void;
+  onOpenFoldersInNewTabs?: (entries: FileEntry[]) => void;
   onOpenItem: (entry: FileEntry) => void;
+  onOpenItems?: (entries: FileEntry[]) => void;
   onContextMenu: (entry: FileEntry) => void;
+  onCopyFiles?: (entries: FileEntry[]) => void;
+  onCopyPaths?: (entries: FileEntry[]) => void;
+  onDeleteEntries?: (entries: FileEntry[]) => void;
   onChangeSort: (next: SortConfig) => void;
   onExpandedPathsChange: (paths: string[]) => void;
   onColumnPathsChange: (paths: string[]) => void;
@@ -251,7 +260,8 @@ export const MainView: React.FC<MainViewProps> = ({
   entries,
   breadcrumbs,
   homePath,
-  selectedPath,
+  selectedEntries,
+  selectionAnchorPath,
   viewMode,
   sortConfig,
   showHidden,
@@ -263,10 +273,16 @@ export const MainView: React.FC<MainViewProps> = ({
   error,
   emptyMessage,
   onSelect,
+  onSelectEntries,
   onOpenFolder,
   onOpenFolderInNewTab,
+  onOpenFoldersInNewTabs,
   onOpenItem,
+  onOpenItems,
   onContextMenu,
+  onCopyFiles,
+  onCopyPaths,
+  onDeleteEntries,
   onChangeSort,
   onExpandedPathsChange,
   onColumnPathsChange,
@@ -301,6 +317,24 @@ export const MainView: React.FC<MainViewProps> = ({
   const [confirmEmptyOpen, setConfirmEmptyOpen] = useState(false);
   const [bgMenu, setBgMenu] = useState<{ x: number; y: number; targetDir: string } | null>(null);
   const bgMenuRef = useRef<HTMLDivElement | null>(null);
+  const [multiMenu, setMultiMenu] = useState<{ x: number; y: number } | null>(null);
+  const multiMenuRef = useRef<HTMLDivElement | null>(null);
+  const [marqueeRect, setMarqueeRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const marqueeCleanupRef = useRef<(() => void) | null>(null);
+
+  const selectedPathSet = useMemo(
+    () => new Set(selectedEntries.map((e) => normalizePathKey(e.path))),
+    [selectedEntries]
+  );
+  const selectedPath =
+    selectedEntries.length > 0 ? selectedEntries[selectedEntries.length - 1].path : null;
+  const isEntrySelected = (entry: FileEntry): boolean =>
+    selectedPathSet.has(normalizePathKey(entry.path));
 
   useEffect(() => {
     if (!bgMenu) return;
@@ -326,8 +360,44 @@ export const MainView: React.FC<MainViewProps> = ({
   }, [bgMenu]);
 
   useEffect(() => {
+    if (!multiMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (multiMenuRef.current && !multiMenuRef.current.contains(e.target as Node)) {
+        setMultiMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMultiMenu(null);
+      }
+    };
+    const onBlur = () => setMultiMenu(null);
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [multiMenu]);
+
+  useEffect(() => {
+    if (selectedEntries.length <= 1) {
+      setMultiMenu(null);
+    }
+  }, [selectedEntries.length]);
+
+  useEffect(() => {
     setBgMenu(null);
+    setMultiMenu(null);
   }, [currentPath, viewMode, tabId]);
+
+  useEffect(() => {
+    return () => {
+      marqueeCleanupRef.current?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!isTrashView) {
@@ -459,7 +529,10 @@ export const MainView: React.FC<MainViewProps> = ({
     }
   };
 
-  const getItemDragProps = (entry: FileEntry): React.HTMLAttributes<HTMLElement> => {
+  const getItemDragProps = (
+    entry: FileEntry,
+    isListRow = false
+  ): React.HTMLAttributes<HTMLElement> => {
     const dropAttrs: Record<string, string> = isDroppableFolder(entry)
       ? {
           "data-drop-folder-path": entry.path,
@@ -472,8 +545,13 @@ export const MainView: React.FC<MainViewProps> = ({
     return {
       ...dropAttrs,
       onPointerDown: (e: React.PointerEvent) => {
-        if (e.button !== 0 || e.ctrlKey || e.metaKey) return;
-        if ((e.target as HTMLElement | null)?.closest(".list-disclosure-btn")) return;
+        if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest(".list-disclosure-btn")) return;
+        if (isListRow && !target?.closest(".list-icon-slot, .list-name-text")) {
+          // In List view, dragging from empty row space or metadata columns starts marquee selection
+          return;
+        }
         onStartItemDrag?.(entry, e);
       },
     } as React.HTMLAttributes<HTMLElement>;
@@ -485,11 +563,204 @@ export const MainView: React.FC<MainViewProps> = ({
     }
     e.preventDefault();
     e.stopPropagation();
+    setMultiMenu(null);
     const menuWidth = 220;
     const menuHeight = 290;
     const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuWidth - 8));
     const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuHeight - 8));
     setBgMenu({ x, y, targetDir });
+  };
+
+  const openMultiContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setBgMenu(null);
+    const menuWidth = 220;
+    const menuHeight = 220;
+    const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuWidth - 8));
+    const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuHeight - 8));
+    setMultiMenu({ x, y });
+  };
+
+  const selectRangeInList = (
+    orderedEntries: FileEntry[],
+    clickedEntry: FileEntry
+  ) => {
+    const clickedKey = normalizePathKey(clickedEntry.path);
+    const anchor =
+      selectionAnchorPath ??
+      (selectedEntries.length > 0 ? selectedEntries[0].path : null);
+    if (!anchor) {
+      onSelect(clickedEntry);
+      return;
+    }
+    const anchorKey = normalizePathKey(anchor);
+    const anchorIdx = orderedEntries.findIndex(
+      (item) => normalizePathKey(item.path) === anchorKey
+    );
+    const clickedIdx = orderedEntries.findIndex(
+      (item) => normalizePathKey(item.path) === clickedKey
+    );
+    if (anchorIdx === -1 || clickedIdx === -1) {
+      onSelect(clickedEntry);
+      return;
+    }
+    const start = Math.min(anchorIdx, clickedIdx);
+    const end = Math.max(anchorIdx, clickedIdx);
+    const range = orderedEntries.slice(start, end + 1);
+    onSelectEntries(range, anchor);
+  };
+
+  const startMarqueeSelection = (
+    downEvent: React.PointerEvent<HTMLElement>,
+    scopeEl: HTMLElement,
+    orderedEntries: FileEntry[],
+    onBeforeSelect?: () => void,
+    options?: { allowListRowWhitespace?: boolean }
+  ) => {
+    if (downEvent.button !== 0 || renamingPath || loading || orderedEntries.length === 0) {
+      return;
+    }
+    const target = downEvent.target as HTMLElement | null;
+    const blockedSelector = options?.allowListRowWhitespace
+      ? ".list-icon-slot, .list-name-text, .list-disclosure-btn, .list-header, .col-resize-handle, .bg-context-menu, button, input, a"
+      : ".icon-tile, .list-row, .miller-row, .gallery-thumb, .list-header, .col-resize-handle, .miller-resize-handle, .bg-context-menu, button, input, a";
+    if (target?.closest(blockedSelector)) {
+      return;
+    }
+    // Ignore clicks on scrollbars
+    const scopeRectInit = scopeEl.getBoundingClientRect();
+    if (
+      downEvent.clientX > scopeRectInit.left + scopeEl.clientWidth ||
+      downEvent.clientY > scopeRectInit.top + scopeEl.clientHeight
+    ) {
+      return;
+    }
+
+    marqueeCleanupRef.current?.();
+    setBgMenu(null);
+    setMultiMenu(null);
+
+    const startX = downEvent.clientX;
+    const startY = downEvent.clientY;
+    const pointerId = downEvent.pointerId;
+    const additive = downEvent.shiftKey;
+    const initialSelected = additive ? [...selectedEntries] : [];
+    const entryByKey = new Map<string, FileEntry>();
+    for (const item of orderedEntries) {
+      entryByKey.set(normalizePathKey(item.path), item);
+    }
+
+    let active = false;
+    let lastSignature = "";
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onCancel);
+      document.body.classList.remove("is-marquee-selecting");
+      setMarqueeRect(null);
+      marqueeCleanupRef.current = null;
+    };
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      if (!active) {
+        if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < 4) {
+          return;
+        }
+        active = true;
+        document.body.classList.add("is-marquee-selecting");
+        onBeforeSelect?.();
+      }
+
+      const bounds = scopeEl.getBoundingClientRect();
+      const clampedX = Math.max(bounds.left, Math.min(bounds.right, moveEvent.clientX));
+      const clampedY = Math.max(bounds.top, Math.min(bounds.bottom, moveEvent.clientY));
+      const clampedStartX = Math.max(bounds.left, Math.min(bounds.right, startX));
+      const clampedStartY = Math.max(bounds.top, Math.min(bounds.bottom, startY));
+
+      const left = Math.min(clampedStartX, clampedX);
+      const top = Math.min(clampedStartY, clampedY);
+      const right = Math.max(clampedStartX, clampedX);
+      const bottom = Math.max(clampedStartY, clampedY);
+
+      setMarqueeRect({
+        left,
+        top,
+        width: right - left,
+        height: bottom - top,
+      });
+
+      const hitEntries: FileEntry[] = [];
+      const seenKeys = new Set<string>();
+      if (additive) {
+        for (const existing of initialSelected) {
+          const key = normalizePathKey(existing.path);
+          if (!seenKeys.has(key)) {
+            seenKeys.add(key);
+            hitEntries.push(existing);
+          }
+        }
+      }
+
+      const nodes = scopeEl.querySelectorAll<HTMLElement>("[data-selectable-path]");
+      nodes.forEach((node) => {
+        const elRect = node.getBoundingClientRect();
+        if (
+          elRect.width === 0 ||
+          elRect.height === 0 ||
+          elRect.right < left ||
+          elRect.left > right ||
+          elRect.bottom < top ||
+          elRect.top > bottom
+        ) {
+          return;
+        }
+        const rawPath = node.getAttribute("data-selectable-path");
+        if (!rawPath) return;
+        const key = normalizePathKey(rawPath);
+        if (seenKeys.has(key)) return;
+        const matched = entryByKey.get(key);
+        if (matched) {
+          seenKeys.add(key);
+          hitEntries.push(matched);
+        }
+      });
+
+      const signature = hitEntries.map((e) => normalizePathKey(e.path)).join("\0");
+      if (signature !== lastSignature) {
+        lastSignature = signature;
+        onSelectEntries(hitEntries, hitEntries[0]?.path ?? null);
+      }
+    };
+
+    const onPointerUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== pointerId) return;
+      const wasActive = active;
+      cleanup();
+      if (wasActive) {
+        const suppressClick = (clickEvent: MouseEvent) => {
+          clickEvent.preventDefault();
+          clickEvent.stopPropagation();
+        };
+        window.addEventListener("click", suppressClick, { capture: true, once: true });
+        window.setTimeout(() => {
+          window.removeEventListener("click", suppressClick, true);
+        }, 0);
+      }
+    };
+
+    const onCancel = () => {
+      cleanup();
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onCancel);
+    marqueeCleanupRef.current = cleanup;
   };
   const sortedEntries = useMemo(
     () => sortEntries(entries, sortConfig),
@@ -895,6 +1166,14 @@ export const MainView: React.FC<MainViewProps> = ({
     return rows;
   }, [viewMode, entries, sortConfig, expandedFolders]);
 
+  const flatListEntryItems = useMemo<FileEntry[]>(
+    () =>
+      flatListRows
+        .filter((row): row is { kind: "entry"; entry: FileEntry; depth: number } => row.kind === "entry")
+        .map((row) => row.entry),
+    [flatListRows]
+  );
+
   // Auto-select first item in Gallery view when entering or changing folder
   useEffect(() => {
     if (viewMode !== "gallery" || loading || sortedEntries.length === 0) return;
@@ -903,7 +1182,7 @@ export const MainView: React.FC<MainViewProps> = ({
     }
   }, [viewMode, loading, sortedEntries, selectedPath, onSelect]);
 
-  // Left/Right arrow navigation in Gallery view
+  // Left/Right arrow navigation in Gallery view (with Shift for range extension)
   useEffect(() => {
     if (viewMode !== "gallery" || sortedEntries.length === 0) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -924,11 +1203,23 @@ export const MainView: React.FC<MainViewProps> = ({
         e.key === "ArrowRight"
           ? Math.min(sortedEntries.length - 1, currentIdx + 1)
           : Math.max(0, currentIdx - 1);
-      onSelect(sortedEntries[nextIdx]);
+      if (e.shiftKey) {
+        const anchor = selectionAnchorPath ?? sortedEntries[currentIdx]?.path ?? null;
+        const anchorIdx = anchor
+          ? sortedEntries.findIndex((item) => normalizePathKey(item.path) === normalizePathKey(anchor))
+          : currentIdx;
+        const safeAnchorIdx = anchorIdx === -1 ? currentIdx : anchorIdx;
+        const start = Math.min(safeAnchorIdx, nextIdx);
+        const end = Math.max(safeAnchorIdx, nextIdx);
+        const range = sortedEntries.slice(start, end + 1);
+        onSelectEntries(range, sortedEntries[safeAnchorIdx].path);
+      } else {
+        onSelect(sortedEntries[nextIdx]);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [viewMode, sortedEntries, selectedPath, onSelect]);
+  }, [viewMode, sortedEntries, selectedPath, selectionAnchorPath, onSelect, onSelectEntries]);
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLElement>) => {
     if (e.target === e.currentTarget) {
@@ -1292,6 +1583,67 @@ export const MainView: React.FC<MainViewProps> = ({
     })),
   ];
 
+  // Ctrl/Cmd+A selects all items in the active view (or active Miller column)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "a") {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target?.isContentEditable ||
+        renamingPath ||
+        loading
+      ) {
+        return;
+      }
+      e.preventDefault();
+      if (viewMode === "list") {
+        if (flatListEntryItems.length > 0) {
+          onSelectEntries(flatListEntryItems, flatListEntryItems[0].path);
+        }
+      } else if (viewMode === "columns") {
+        let targetColIdx = allMillerColumns.length - 1;
+        if (selectedPath) {
+          const selKey = normalizePathKey(selectedPath);
+          const foundIdx = allMillerColumns.findIndex((col) =>
+            col.entries.some((item) => normalizePathKey(item.path) === selKey)
+          );
+          if (foundIdx !== -1) {
+            targetColIdx = foundIdx;
+          }
+        }
+        const targetCol = allMillerColumns[targetColIdx];
+        if (targetCol && targetCol.entries.length > 0) {
+          setColumnPreview(null);
+          if (targetColIdx < allMillerColumns.length - 1) {
+            const nextSubCols = subColumns.slice(0, targetColIdx);
+            setSubColumns(nextSubCols);
+            onColumnPathsChange(nextSubCols.map((c) => c.path));
+          }
+          onSelectEntries(targetCol.entries, targetCol.entries[0].path);
+        }
+      } else if (sortedEntries.length > 0) {
+        onSelectEntries(sortedEntries, sortedEntries[0].path);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    allMillerColumns,
+    flatListEntryItems,
+    loading,
+    onColumnPathsChange,
+    onSelectEntries,
+    renamingPath,
+    selectedPath,
+    sortedEntries,
+    subColumns,
+    viewMode,
+  ]);
+
   // Reveal, highlight, and scroll the target directory into view when switching to List or Columns view
   useEffect(() => {
     if (!revealRequest || loading) return;
@@ -1463,7 +1815,16 @@ export const MainView: React.FC<MainViewProps> = ({
               </div>
             </div>
 
-            <div className="list-body" role="rowgroup" onClick={handleCanvasClick}>
+            <div
+              className="list-body"
+              role="rowgroup"
+              onClick={handleCanvasClick}
+              onPointerDown={(e) =>
+                startMarqueeSelection(e, e.currentTarget, flatListEntryItems, undefined, {
+                  allowListRowWhitespace: true,
+                })
+              }
+            >
               {flatListRows.map((row, idx) => {
                 if (row.kind === "status") {
                   return (
@@ -1489,8 +1850,7 @@ export const MainView: React.FC<MainViewProps> = ({
 
                 const { entry, depth } = row;
                 const entryKey = normalizePathKey(entry.path);
-                const isSelected =
-                  selectedPath !== null && normalizePathKey(selectedPath) === entryKey;
+                const isSelected = isEntrySelected(entry);
                 const isExpanded = Boolean(expandedFolders[entryKey]);
                 const isRenaming = isRenamingEntry(entry);
                 return (
@@ -1506,11 +1866,17 @@ export const MainView: React.FC<MainViewProps> = ({
                     role="row"
                     tabIndex={0}
                     style={listGridStyle}
+                    data-selectable-path={entry.path}
                     className={`list-row ${idx % 2 === 1 ? "alt" : ""} ${isSelected ? "selected" : ""} ${isRenaming ? "is-renaming" : ""} ${isDropTarget(entry.path) ? "is-drop-target" : ""}`}
-                    {...getItemDragProps(entry)}
+                    {...getItemDragProps(entry, true)}
                     onClick={(e) => {
                       e.stopPropagation();
                       if (isRenaming) return;
+                      if (e.shiftKey) {
+                        e.preventDefault();
+                        selectRangeInList(flatListEntryItems, entry);
+                        return;
+                      }
                       if (entry.isDir && (e.ctrlKey || e.metaKey)) {
                         e.preventDefault();
                         onOpenFolderInNewTab?.(entry.path);
@@ -1528,6 +1894,11 @@ export const MainView: React.FC<MainViewProps> = ({
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
+                      if (selectedEntries.length > 1 && isEntrySelected(entry)) {
+                        openMultiContextMenu(e);
+                        return;
+                      }
+                      setMultiMenu(null);
                       onSelect(entry);
                       onContextMenu(entry);
                     }}
@@ -1620,6 +1991,16 @@ export const MainView: React.FC<MainViewProps> = ({
               >
                 <div
                   className="miller-column-scroll"
+                  onPointerDown={(e) =>
+                    startMarqueeSelection(e, e.currentTarget, col.entries, () => {
+                      setColumnPreview(null);
+                      if (colIdx < allMillerColumns.length - 1) {
+                        const nextSubCols = subColumns.slice(0, colIdx);
+                        setSubColumns(nextSubCols);
+                        onColumnPathsChange(nextSubCols.map((c) => c.path));
+                      }
+                    })
+                  }
                   onContextMenu={(e) => openBackgroundContextMenu(e, col.path)}
                   data-drop-folder-path={col.path && !col.path.startsWith("virtual://") ? col.path : undefined}
                 >
@@ -1634,9 +2015,12 @@ export const MainView: React.FC<MainViewProps> = ({
                   ) : (
                     col.entries.map((entry) => {
                       const entryKey = normalizePathKey(entry.path);
+                      const isMultiSelected = selectedEntries.length > 1 && isEntrySelected(entry);
                       const isSelected =
-                        col.selectedPath !== null &&
-                        normalizePathKey(col.selectedPath) === entryKey;
+                        isMultiSelected ||
+                        (selectedEntries.length <= 1 &&
+                          col.selectedPath !== null &&
+                          normalizePathKey(col.selectedPath) === entryKey);
                       const isTrail =
                         colIdx < allMillerColumns.length - 1 &&
                         normalizePathKey(allMillerColumns[colIdx + 1].path) === entryKey;
@@ -1675,9 +2059,22 @@ export const MainView: React.FC<MainViewProps> = ({
                         <button
                           key={entry.path}
                           type="button"
+                          data-selectable-path={entry.path}
                           className={`miller-row ${isSelected ? "selected" : ""} ${isTrail && !isSelected ? "trail" : ""} ${isDropTarget(entry.path) ? "is-drop-target" : ""}`}
                           {...getItemDragProps(entry)}
                           onClick={(e) => {
+                            if (e.shiftKey) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setColumnPreview(null);
+                              if (colIdx < allMillerColumns.length - 1) {
+                                const nextSubCols = subColumns.slice(0, colIdx);
+                                setSubColumns(nextSubCols);
+                                onColumnPathsChange(nextSubCols.map((c) => c.path));
+                              }
+                              selectRangeInList(col.entries, entry);
+                              return;
+                            }
                             if (entry.isDir && (e.ctrlKey || e.metaKey)) {
                               e.preventDefault();
                               e.stopPropagation();
@@ -1696,6 +2093,11 @@ export const MainView: React.FC<MainViewProps> = ({
                           onContextMenu={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
+                            if (selectedEntries.length > 1 && isEntrySelected(entry)) {
+                              openMultiContextMenu(e);
+                              return;
+                            }
+                            setMultiMenu(null);
                             onSelect(entry);
                             if (colIdx > 0) {
                               setSubColumns((prev) =>
@@ -1843,18 +2245,34 @@ export const MainView: React.FC<MainViewProps> = ({
             )}
           </div>
 
-          <div className="gallery-strip" role="listbox" aria-label="Items strip">
+          <div
+            className="gallery-strip"
+            role="listbox"
+            aria-label="Items strip"
+            aria-multiselectable="true"
+            onPointerDown={(e) => startMarqueeSelection(e, e.currentTarget, sortedEntries)}
+          >
             {sortedEntries.map((entry) => {
-              const isSelected = galleryActiveItem?.path === entry.path;
+              const isSelected =
+                selectedEntries.length > 0
+                  ? isEntrySelected(entry)
+                  : galleryActiveItem?.path === entry.path;
               return (
                 <button
                   key={entry.path}
                   type="button"
                   role="option"
                   aria-selected={isSelected}
+                  data-selectable-path={entry.path}
                   className={`gallery-thumb ${isSelected ? "selected" : ""} ${isDropTarget(entry.path) ? "is-drop-target" : ""}`}
                   {...getItemDragProps(entry)}
                   onClick={(e) => {
+                    if (e.shiftKey) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      selectRangeInList(sortedEntries, entry);
+                      return;
+                    }
                     if (entry.isDir && (e.ctrlKey || e.metaKey)) {
                       e.preventDefault();
                       e.stopPropagation();
@@ -1873,6 +2291,11 @@ export const MainView: React.FC<MainViewProps> = ({
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
+                    if (selectedEntries.length > 1 && isEntrySelected(entry)) {
+                      openMultiContextMenu(e);
+                      return;
+                    }
+                    setMultiMenu(null);
                     onSelect(entry);
                     onContextMenu(entry);
                   }}
@@ -1909,7 +2332,7 @@ export const MainView: React.FC<MainViewProps> = ({
     return (
       <div className="icon-grid" onClick={handleCanvasClick}>
         {sortedEntries.map((entry) => {
-          const isSelected = selectedPath === entry.path;
+          const isSelected = isEntrySelected(entry);
           const isRenaming = isRenamingEntry(entry);
           if (isRenaming) {
             return (
@@ -1943,10 +2366,16 @@ export const MainView: React.FC<MainViewProps> = ({
             <button
               key={entry.path}
               type="button"
+              data-selectable-path={entry.path}
               className={`icon-tile ${isSelected ? "selected" : ""} ${isDropTarget(entry.path) ? "is-drop-target" : ""}`}
               {...getItemDragProps(entry)}
               onClick={(e) => {
                 e.stopPropagation();
+                if (e.shiftKey) {
+                  e.preventDefault();
+                  selectRangeInList(sortedEntries, entry);
+                  return;
+                }
                 if (entry.isDir && (e.ctrlKey || e.metaKey)) {
                   e.preventDefault();
                   onOpenFolderInNewTab?.(entry.path);
@@ -1964,6 +2393,11 @@ export const MainView: React.FC<MainViewProps> = ({
               onContextMenu={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
+                if (selectedEntries.length > 1 && isEntrySelected(entry)) {
+                  openMultiContextMenu(e);
+                  return;
+                }
+                setMultiMenu(null);
                 onSelect(entry);
                 onContextMenu(entry);
               }}
@@ -2116,11 +2550,186 @@ export const MainView: React.FC<MainViewProps> = ({
       <main
         className={`finder-canvas view-${viewMode}`}
         onClick={handleCanvasClick}
+        onPointerDown={(e) => {
+          if (viewMode === "icons") {
+            startMarqueeSelection(e, e.currentTarget, sortedEntries);
+          }
+        }}
         onContextMenu={(e) => openBackgroundContextMenu(e, currentPath)}
         aria-label="Folder contents"
       >
         {renderBody()}
       </main>
+
+      {marqueeRect && (
+        <div
+          className="selection-marquee"
+          style={{
+            left: `${marqueeRect.left}px`,
+            top: `${marqueeRect.top}px`,
+            width: `${marqueeRect.width}px`,
+            height: `${marqueeRect.height}px`,
+          }}
+          aria-hidden="true"
+        />
+      )}
+
+      {multiMenu && selectedEntries.length > 1 && (() => {
+        const count = selectedEntries.length;
+        const folderItems = selectedEntries.filter((item) => item.isDir);
+        const allFolders = folderItems.length === count;
+        const copyableItems = selectedEntries.filter(
+          (item) =>
+            item.entryKind !== "app" &&
+            item.entryKind !== "drive" &&
+            !item.path.startsWith("virtual://") &&
+            !item.path.startsWith("trash://")
+        );
+        const deletableItems = isTrashView
+          ? []
+          : selectedEntries.filter(
+              (item) =>
+                (item.entryKind === "file" || item.entryKind === "folder") &&
+                !item.path.startsWith("virtual://") &&
+                !item.path.startsWith("app://") &&
+                !item.path.startsWith("trash://")
+            );
+        const realPathItems = selectedEntries.filter(
+          (item) => !item.path.startsWith("virtual://") && !item.path.startsWith("trash://")
+        );
+
+        return (
+          <div
+            ref={multiMenuRef}
+            className="bg-context-menu"
+            role="menu"
+            aria-label={`${count} items actions`}
+            style={{ left: `${multiMenu.x}px`, top: `${multiMenu.y}px` }}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div className="bg-context-menu-header">{count} items selected</div>
+
+            {isTrashView ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="bg-context-menu-item destructive"
+                disabled={!canEmptyTrash}
+                onClick={() => {
+                  setMultiMenu(null);
+                  setConfirmEmptyOpen(true);
+                }}
+              >
+                <Trash2 size={14} strokeWidth={1.8} />
+                <span>Empty Trash…</span>
+              </button>
+            ) : (
+              <>
+                {allFolders ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="bg-context-menu-item"
+                    onClick={() => {
+                      const targets = [...folderItems];
+                      setMultiMenu(null);
+                      onOpenFoldersInNewTabs?.(targets);
+                    }}
+                  >
+                    <FolderOpen size={14} strokeWidth={1.8} />
+                    <span>Open in New Tabs</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="bg-context-menu-item"
+                      onClick={() => {
+                        const targets = [...selectedEntries];
+                        setMultiMenu(null);
+                        onOpenItems?.(targets);
+                      }}
+                    >
+                      <ExternalLink size={14} strokeWidth={1.8} />
+                      <span>Open</span>
+                    </button>
+                    {folderItems.length > 0 && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="bg-context-menu-item"
+                        onClick={() => {
+                          const targets = [...folderItems];
+                          setMultiMenu(null);
+                          onOpenFoldersInNewTabs?.(targets);
+                        }}
+                      >
+                        <FolderOpen size={14} strokeWidth={1.8} />
+                        <span>
+                          Open {folderItems.length}{" "}
+                          {folderItems.length === 1 ? "Folder" : "Folders"} in New{" "}
+                          {folderItems.length === 1 ? "Tab" : "Tabs"}
+                        </span>
+                      </button>
+                    )}
+                  </>
+                )}
+
+                <div className="bg-context-menu-sep" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="bg-context-menu-item"
+                  disabled={copyableItems.length === 0}
+                  onClick={() => {
+                    const targets = [...copyableItems];
+                    setMultiMenu(null);
+                    onCopyFiles?.(targets);
+                  }}
+                >
+                  <Copy size={14} strokeWidth={1.8} />
+                  <span>Copy {count} Items</span>
+                  <span className="bg-context-menu-shortcut">Ctrl+C</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="bg-context-menu-item"
+                  disabled={realPathItems.length === 0}
+                  onClick={() => {
+                    const targets = [...realPathItems];
+                    setMultiMenu(null);
+                    onCopyPaths?.(targets);
+                  }}
+                >
+                  <Link size={14} strokeWidth={1.8} />
+                  <span>Copy Paths</span>
+                </button>
+
+                <div className="bg-context-menu-sep" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="bg-context-menu-item destructive"
+                  disabled={deletableItems.length === 0}
+                  onClick={() => {
+                    const targets = [...deletableItems];
+                    setMultiMenu(null);
+                    onDeleteEntries?.(targets);
+                  }}
+                >
+                  <Trash2 size={14} strokeWidth={1.8} />
+                  <span>Move to Trash</span>
+                  <span className="bg-context-menu-shortcut">Del</span>
+                </button>
+              </>
+            )}
+          </div>
+        );
+      })()}
 
       {bgMenu && (
         <div
@@ -2349,8 +2958,8 @@ export const MainView: React.FC<MainViewProps> = ({
         <span>
           {loading
             ? loadingMessage || "Loading…"
-            : selectedPath
-              ? `1 of ${sortedEntries.length} ${sortedEntries.length === 1 ? "item" : "items"} selected`
+            : selectedEntries.length > 0
+              ? `${selectedEntries.length} of ${sortedEntries.length} ${sortedEntries.length === 1 ? "item" : "items"} selected`
               : `${sortedEntries.length} ${sortedEntries.length === 1 ? "item" : "items"}`}
         </span>
       </footer>

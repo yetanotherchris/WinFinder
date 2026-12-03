@@ -181,7 +181,8 @@ function loadBrowserCustomFavorites(): FavoriteFolder[] {
 }
 
 interface InAppItemDrag {
-  entry: FileEntry;
+  entries: FileEntry[];
+  primaryEntry: FileEntry;
   clientX: number;
   clientY: number;
   dropState: FavoriteDropState;
@@ -209,7 +210,8 @@ interface TabState {
   pendingPath: string | null;
   history: HistoryEntry[];
   historyIndex: number;
-  selectedEntry: FileEntry | null;
+  selectedEntries: FileEntry[];
+  selectionAnchorPath: string | null;
   viewMode: ViewMode;
   sortConfig: SortConfig;
   expandedPaths: string[];
@@ -234,7 +236,8 @@ function createTabState(id: string, overrides?: Partial<TabState>): TabState {
     pendingPath: null,
     history: [],
     historyIndex: -1,
-    selectedEntry: null,
+    selectedEntries: [],
+    selectionAnchorPath: null,
     viewMode: DEFAULT_VIEW_MODE,
     sortConfig: DEFAULT_SORT,
     expandedPaths: [],
@@ -407,7 +410,10 @@ export const App: React.FC = () => {
   const activePanel = activeTab.activePanel;
   const history = activeTab.history;
   const historyIndex = activeTab.historyIndex;
-  const selectedEntry = activeTab.selectedEntry;
+  const selectedEntries = activeTab.selectedEntries;
+  const selectionAnchorPath = activeTab.selectionAnchorPath;
+  const selectedEntry =
+    selectedEntries.length > 0 ? selectedEntries[selectedEntries.length - 1] : null;
   const viewMode = activeTab.viewMode;
   const sortConfig = activeTab.sortConfig;
   const expandedPaths = activeTab.expandedPaths;
@@ -444,7 +450,26 @@ export const App: React.FC = () => {
 
   const setSelectedEntry = useCallback(
     (entry: FileEntry | null) => {
-      updateActiveTab({ selectedEntry: entry });
+      updateActiveTab({
+        selectedEntries: entry ? [entry] : [],
+        selectionAnchorPath: entry ? entry.path : null,
+      });
+    },
+    [updateActiveTab]
+  );
+
+  const setSelection = useCallback(
+    (entries: FileEntry[], anchorPath?: string | null) => {
+      updateActiveTab((prev) => ({
+        ...prev,
+        selectedEntries: entries,
+        selectionAnchorPath:
+          anchorPath !== undefined
+            ? anchorPath
+            : entries.length === 0
+              ? null
+              : (prev.selectionAnchorPath ?? entries[0].path),
+      }));
     },
     [updateActiveTab]
   );
@@ -479,8 +504,8 @@ export const App: React.FC = () => {
   const renamingPathRef = useRef<string | null>(renamingPath);
   renamingPathRef.current = renamingPath;
   const [refreshSeq, setRefreshSeq] = useState<number>(0);
-  const mockClipboardRef = useRef<FileEntry | null>(null);
-  const moveItemHandlerRef = useRef<((entry: FileEntry, destDir: string) => Promise<void>) | null>(
+  const mockClipboardRef = useRef<FileEntry[]>([]);
+  const moveItemsHandlerRef = useRef<((entries: FileEntry[], destDir: string) => Promise<void>) | null>(
     null
   );
   const unlockingDriveRef = useRef<string | null>(null);
@@ -532,6 +557,8 @@ export const App: React.FC = () => {
   viewModeRef.current = viewMode;
   const sortConfigRef = useRef<SortConfig>(sortConfig);
   sortConfigRef.current = sortConfig;
+  const selectedEntriesRef = useRef<FileEntry[]>(selectedEntries);
+  selectedEntriesRef.current = selectedEntries;
   const selectedEntryRef = useRef<FileEntry | null>(selectedEntry);
   selectedEntryRef.current = selectedEntry;
   const expandedPathsRef = useRef<string[]>(expandedPaths);
@@ -674,6 +701,23 @@ export const App: React.FC = () => {
     (entry: FileEntry, downEvent: React.PointerEvent) => {
       dragCleanupRef.current?.();
 
+      const currentSel = selectedEntriesRef.current;
+      const entryKey = normalizePathKey(entry.path);
+      const isEntryInMultiSel =
+        currentSel.length > 1 &&
+        currentSel.some((item) => normalizePathKey(item.path) === entryKey);
+      const dragEntries = isEntryInMultiSel
+        ? currentSel.filter(
+            (item) =>
+              (item.entryKind === "file" || item.entryKind === "folder") &&
+              !item.path.startsWith("virtual://") &&
+              !item.path.startsWith("app://") &&
+              !item.path.startsWith("trash://")
+          )
+        : [entry];
+      const effectiveEntries = dragEntries.length > 0 ? dragEntries : [entry];
+      const allDirs = effectiveEntries.every((item) => item.isDir);
+
       const startX = downEvent.clientX;
       const startY = downEvent.clientY;
       const pointerId = downEvent.pointerId;
@@ -688,7 +732,7 @@ export const App: React.FC = () => {
         dropTargetFolderName: string | null;
       } => {
         // 1. Check Favorites sidebar drop zone (folders only)
-        if (entry.isDir) {
+        if (allDirs) {
           const favEl = favoritesSectionRef.current;
           if (favEl) {
             const rect = favEl.getBoundingClientRect();
@@ -700,7 +744,10 @@ export const App: React.FC = () => {
             if (inside) {
               const locs = locationsRef.current;
               const current = customFavoritesRef.current;
-              if (isPathInFavorites(entry.path, locs, current)) {
+              const nonDuplicates = effectiveEntries.filter(
+                (item) => !isPathInFavorites(item.path, locs, current)
+              );
+              if (nonDuplicates.length === 0) {
                 return {
                   dropState: "duplicate",
                   dropTargetFolderPath: null,
@@ -725,9 +772,14 @@ export const App: React.FC = () => {
 
         // 2. Check folder drop targets in main view / breadcrumbs / Miller columns
         const elements = document.elementsFromPoint(clientX, clientY);
-        const srcKey = normalizePathKey(entry.path);
-        const srcParent = getParentDirPath(entry.path);
-        const srcParentKey = srcParent ? normalizePathKey(srcParent) : null;
+        const draggedMeta = effectiveEntries.map((item) => {
+          const parent = getParentDirPath(item.path);
+          return {
+            entry: item,
+            key: normalizePathKey(item.path),
+            parentKey: parent ? normalizePathKey(parent) : null,
+          };
+        });
 
         for (const el of elements) {
           const targetEl = (el as HTMLElement).closest?.("[data-drop-folder-path]") as HTMLElement | null;
@@ -735,9 +787,20 @@ export const App: React.FC = () => {
           const targetPath = targetEl.getAttribute("data-drop-folder-path");
           if (!targetPath || targetPath.startsWith("virtual://")) continue;
           const targetKey = normalizePathKey(targetPath);
-          if (targetKey === srcKey) continue;
-          if (srcParentKey && targetKey === srcParentKey) continue;
-          if (entry.isDir && isPathWithinRoot(targetPath, entry.path)) continue;
+
+          // Target is invalid if any dragged folder would be moved into itself or its own descendant
+          const conflictsWithSelf = draggedMeta.some(
+            (m) =>
+              targetKey === m.key ||
+              (m.entry.isDir && isPathWithinRoot(targetPath, m.entry.path))
+          );
+          if (conflictsWithSelf) continue;
+
+          // Target must actually move at least one item out of its current parent
+          const anyMovable = draggedMeta.some(
+            (m) => !m.parentKey || targetKey !== m.parentKey
+          );
+          if (!anyMovable) continue;
 
           const targetName =
             targetEl.getAttribute("data-drop-folder-name") ||
@@ -796,7 +859,8 @@ export const App: React.FC = () => {
         const evalRes = evaluatePoint(moveEvent.clientX, moveEvent.clientY);
         setBodyDragClasses(evalRes.dropState, evalRes.dropTargetFolderPath !== null);
         setInAppDrag({
-          entry,
+          entries: effectiveEntries,
+          primaryEntry: entry,
           clientX: moveEvent.clientX,
           clientY: moveEvent.clientY,
           dropState: evalRes.dropState,
@@ -823,10 +887,12 @@ export const App: React.FC = () => {
             window.removeEventListener("click", suppressClick, true);
           }, 0);
 
-          if (entry.isDir && finalEval.dropState === "accept") {
-            handleAddFavorites([{ name: entry.name, path: entry.path }]);
+          if (allDirs && finalEval.dropState === "accept") {
+            handleAddFavorites(
+              effectiveEntries.map((item) => ({ name: item.name, path: item.path }))
+            );
           } else if (finalEval.dropTargetFolderPath) {
-            void moveItemHandlerRef.current?.(entry, finalEval.dropTargetFolderPath);
+            void moveItemsHandlerRef.current?.(effectiveEntries, finalEval.dropTargetFolderPath);
           }
         }
       };
@@ -976,7 +1042,8 @@ export const App: React.FC = () => {
       updateTab(tabId, {
         error: null,
         bitlockerNotice: null,
-        selectedEntry: null,
+        selectedEntries: [],
+        selectionAnchorPath: null,
       });
 
       if (!isTauriRuntime()) {
@@ -1465,7 +1532,8 @@ export const App: React.FC = () => {
         searchListing: null,
         searchLoading: false,
         searchError: null,
-        selectedEntry: null,
+        selectedEntries: [],
+        selectionAnchorPath: null,
       });
     },
     [updateTab]
@@ -1504,7 +1572,8 @@ export const App: React.FC = () => {
 
       updateTab(tabId, {
         searchError: null,
-        selectedEntry: null,
+        selectedEntries: [],
+        selectionAnchorPath: null,
       });
 
       if (!isTauriRuntime()) {
@@ -1633,7 +1702,10 @@ export const App: React.FC = () => {
           const selectKey = normalizePathKey(selectPath);
           const matched = listing.entries.find((e) => normalizePathKey(e.path) === selectKey);
           if (matched) {
-            updateTab(tabId, { selectedEntry: matched });
+            updateTab(tabId, {
+              selectedEntries: [matched],
+              selectionAnchorPath: matched.path,
+            });
           }
         }
         return;
@@ -1656,7 +1728,8 @@ export const App: React.FC = () => {
           nextHistory.push({ path: data.currentPath, panel: targetPanel });
           return {
             ...prev,
-            selectedEntry: matchedEntry ?? prev.selectedEntry,
+            selectedEntries: matchedEntry ? [matchedEntry] : prev.selectedEntries,
+            selectionAnchorPath: matchedEntry ? matchedEntry.path : prev.selectionAnchorPath,
             history: nextHistory,
             historyIndex: prev.historyIndex + 1,
           };
@@ -2271,7 +2344,8 @@ export const App: React.FC = () => {
                 ),
               }
             : prev.listing,
-          selectedEntry: updatedEntry,
+          selectedEntries: [updatedEntry],
+          selectionAnchorPath: updatedEntry.path,
         }));
         return newPath;
       }
@@ -2391,22 +2465,23 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const handleCopyFile = useCallback(async (entry: FileEntry) => {
-    if (
-      !entry ||
-      entry.entryKind === "app" ||
-      entry.entryKind === "drive" ||
-      entry.path.startsWith("virtual://") ||
-      entry.path.startsWith("trash://")
-    ) {
-      return;
-    }
+  const handleCopyFiles = useCallback(async (entries: FileEntry[]) => {
+    const valid = entries.filter(
+      (entry) =>
+        entry &&
+        entry.entryKind !== "app" &&
+        entry.entryKind !== "drive" &&
+        !entry.path.startsWith("virtual://") &&
+        !entry.path.startsWith("trash://")
+    );
+    if (valid.length === 0) return;
+
     if (!isTauriRuntime()) {
-      mockClipboardRef.current = entry;
+      mockClipboardRef.current = valid;
       return;
     }
     try {
-      await invoke("copy_file_to_clipboard", { path: entry.path });
+      await invoke("copy_files_to_clipboard", { paths: valid.map((e) => e.path) });
     } catch (err) {
       setRenameError(typeof err === "string" ? err : String(err));
     }
@@ -2418,26 +2493,29 @@ export const App: React.FC = () => {
       if (!destDir || destDir.startsWith("virtual://") || isSearchMode || isTrashView) return;
 
       if (!isTauriRuntime()) {
-        const clip = mockClipboardRef.current;
-        if (!clip || !listing) return;
-        const copyName = clip.isDir
-          ? `${clip.name} - Copy`
-          : clip.name.includes(".")
-            ? `${clip.name.slice(0, clip.name.lastIndexOf("."))} - Copy${clip.name.slice(clip.name.lastIndexOf("."))}`
-            : `${clip.name} - Copy`;
+        const clips = mockClipboardRef.current;
+        if (clips.length === 0 || !listing) return;
         const sep = destDir.includes("\\") ? "\\" : "/";
-        const copiedEntry: FileEntry = {
-          ...clip,
-          name: copyName,
-          path: `${destDir.replace(/[\\/]+$/, "")}${sep}${copyName}`,
-          modifiedMs: Date.now(),
-        };
+        const copiedEntries: FileEntry[] = clips.map((clip) => {
+          const copyName = clip.isDir
+            ? `${clip.name} - Copy`
+            : clip.name.includes(".")
+              ? `${clip.name.slice(0, clip.name.lastIndexOf("."))} - Copy${clip.name.slice(clip.name.lastIndexOf("."))}`
+              : `${clip.name} - Copy`;
+          return {
+            ...clip,
+            name: copyName,
+            path: `${destDir.replace(/[\\/]+$/, "")}${sep}${copyName}`,
+            modifiedMs: Date.now(),
+          };
+        });
         updateActiveTab((prev) => ({
           ...prev,
           listing: prev.listing
-            ? { ...prev.listing, entries: [...prev.listing.entries, copiedEntry] }
+            ? { ...prev.listing, entries: [...prev.listing.entries, ...copiedEntries] }
             : prev.listing,
-          selectedEntry: copiedEntry,
+          selectedEntries: copiedEntries,
+          selectionAnchorPath: copiedEntries[0]?.path ?? null,
         }));
         return;
       }
@@ -2452,12 +2530,12 @@ export const App: React.FC = () => {
         if (listing && normalizePathKey(listing.currentPath) === normalizePathKey(destDir)) {
           const refreshed = await fetchDirectory(listing.currentPath, { forceRefresh: true });
           if (refreshed) {
-            const firstKey = normalizePathKey(createdPaths[0]);
-            const matched = refreshed.entries.find(
-              (e) => normalizePathKey(e.path) === firstKey
+            const createdKeys = new Set(createdPaths.map((p) => normalizePathKey(p)));
+            const matched = refreshed.entries.filter((e) =>
+              createdKeys.has(normalizePathKey(e.path))
             );
-            if (matched) {
-              setSelectedEntry(matched);
+            if (matched.length > 0) {
+              setSelection(matched, matched[0].path);
             }
           }
         }
@@ -2465,35 +2543,40 @@ export const App: React.FC = () => {
         setRenameError(typeof err === "string" ? err : String(err));
       }
     },
-    [fetchDirectory, isSearchMode, isTrashView, listing, setSelectedEntry, updateActiveTab]
+    [fetchDirectory, isSearchMode, isTrashView, listing, setSelection, updateActiveTab]
   );
 
-  const handleDeleteEntry = useCallback(
-    async (entry: FileEntry | null) => {
-      if (!isRenamableEntry(entry, isTrashView) || !entry) return;
+  const handleDeleteEntries = useCallback(
+    async (entries: FileEntry[]) => {
+      const deletable = entries.filter((entry) => isRenamableEntry(entry, isTrashView));
+      if (deletable.length === 0) return;
 
       if (!isTauriRuntime()) {
+        const delKeys = new Set(deletable.map((e) => normalizePathKey(e.path)));
         updateActiveTab((prev) => ({
           ...prev,
           listing: prev.listing
             ? {
                 ...prev.listing,
                 entries: prev.listing.entries.filter(
-                  (e) => normalizePathKey(e.path) !== normalizePathKey(entry.path)
+                  (e) => !delKeys.has(normalizePathKey(e.path))
                 ),
               }
             : prev.listing,
-          selectedEntry: null,
+          selectedEntries: [],
+          selectionAnchorPath: null,
         }));
         return;
       }
 
       try {
-        await invoke("delete_item", { path: entry.path });
-        invalidateCachedDirectory(entry.path);
-        const parentDir = getParentDirPath(entry.path);
-        if (parentDir) {
-          invalidateCachedDirectory(parentDir);
+        await invoke("delete_items", { paths: deletable.map((e) => e.path) });
+        for (const entry of deletable) {
+          invalidateCachedDirectory(entry.path);
+          const parentDir = getParentDirPath(entry.path);
+          if (parentDir) {
+            invalidateCachedDirectory(parentDir);
+          }
         }
         invalidateCachedDirectory("virtual://trash");
         setSelectedEntry(null);
@@ -2511,36 +2594,50 @@ export const App: React.FC = () => {
     [fetchDirectory, isSearchMode, isTrashView, listing, runSearch, searchQuery, setSelectedEntry, updateActiveTab]
   );
 
-  const handleMoveItem = useCallback(
-    async (entry: FileEntry, destinationDir: string) => {
-      if (!isRenamableEntry(entry, isTrashView)) return;
+  const handleMoveItems = useCallback(
+    async (entries: FileEntry[], destinationDir: string) => {
       if (!destinationDir || destinationDir.startsWith("virtual://")) return;
+      const destKey = normalizePathKey(destinationDir);
+      const movable = entries.filter((entry) => {
+        if (!isRenamableEntry(entry, isTrashView)) return false;
+        const entryKey = normalizePathKey(entry.path);
+        if (entryKey === destKey) return false;
+        if (entry.isDir && isPathWithinRoot(destinationDir, entry.path)) return false;
+        const parent = getParentDirPath(entry.path);
+        if (parent && normalizePathKey(parent) === destKey) return false;
+        return true;
+      });
+      if (movable.length === 0) return;
 
       if (!isTauriRuntime()) {
+        const movedKeys = new Set(movable.map((e) => normalizePathKey(e.path)));
         updateActiveTab((prev) => ({
           ...prev,
           listing: prev.listing
             ? {
                 ...prev.listing,
                 entries: prev.listing.entries.filter(
-                  (e) => normalizePathKey(e.path) !== normalizePathKey(entry.path)
+                  (e) => !movedKeys.has(normalizePathKey(e.path))
                 ),
               }
             : prev.listing,
-          selectedEntry: null,
+          selectedEntries: [],
+          selectionAnchorPath: null,
         }));
         return;
       }
 
       try {
-        await invoke<string>("move_item", {
-          sourcePath: entry.path,
+        await invoke<string[]>("move_items", {
+          sourcePaths: movable.map((e) => e.path),
           destinationDir,
         });
-        invalidateCachedDirectory(entry.path);
-        const parentDir = getParentDirPath(entry.path);
-        if (parentDir) {
-          invalidateCachedDirectory(parentDir);
+        for (const entry of movable) {
+          invalidateCachedDirectory(entry.path);
+          const parentDir = getParentDirPath(entry.path);
+          if (parentDir) {
+            invalidateCachedDirectory(parentDir);
+          }
         }
         invalidateCachedDirectory(destinationDir);
         setSelectedEntry(null);
@@ -2557,15 +2654,40 @@ export const App: React.FC = () => {
     },
     [fetchDirectory, isSearchMode, isTrashView, listing, runSearch, searchQuery, setSelectedEntry, updateActiveTab]
   );
-  moveItemHandlerRef.current = handleMoveItem;
+  moveItemsHandlerRef.current = handleMoveItems;
 
-  const handleCopyPath = useCallback(async (entry: FileEntry) => {
+  const handleCopyPaths = useCallback(async (entries: FileEntry[]) => {
+    if (entries.length === 0) return;
     try {
-      await navigator.clipboard.writeText(entry.path);
+      await navigator.clipboard.writeText(entries.map((e) => e.path).join("\n"));
     } catch {
       // Clipboard API unavailable
     }
   }, []);
+
+  const handleOpenItems = useCallback(
+    async (entries: FileEntry[]) => {
+      for (const entry of entries) {
+        if (entry.isDir) {
+          void openFolderInNewTab(entry.path);
+        } else {
+          void handleOpenItem(entry);
+        }
+      }
+    },
+    [handleOpenItem, openFolderInNewTab]
+  );
+
+  const handleOpenFoldersInNewTabs = useCallback(
+    async (entries: FileEntry[]) => {
+      for (const entry of entries) {
+        if (entry.isDir) {
+          void openFolderInNewTab(entry.path);
+        }
+      }
+    },
+    [openFolderInNewTab]
+  );
 
   const handleNewFolder = useCallback(
     async (targetDirOverride?: string, startRename = false) => {
@@ -2588,7 +2710,8 @@ export const App: React.FC = () => {
           listing: prev.listing
             ? { ...prev.listing, entries: [...prev.listing.entries, createdEntry] }
             : prev.listing,
-          selectedEntry: createdEntry,
+          selectedEntries: [createdEntry],
+          selectionAnchorPath: createdEntry.path,
         }));
         if (startRename) handleStartRename(createdEntry);
         return;
@@ -2642,7 +2765,8 @@ export const App: React.FC = () => {
           listing: prev.listing
             ? { ...prev.listing, entries: [...prev.listing.entries, createdEntry] }
             : prev.listing,
-          selectedEntry: createdEntry,
+          selectedEntries: [createdEntry],
+          selectionAnchorPath: createdEntry.path,
         }));
         handleStartRename(createdEntry);
         return;
@@ -2687,14 +2811,15 @@ export const App: React.FC = () => {
 
   const handleOpenInTerminal = useCallback(async () => {
     if (!isTauriRuntime()) return;
+    const singleSel = selectedEntries.length === 1 ? selectedEntries[0] : null;
     const hasRealSelection = Boolean(
-      selectedEntry &&
-        selectedEntry.entryKind !== "app" &&
-        !selectedEntry.path.startsWith("virtual://")
+      singleSel &&
+        singleSel.entryKind !== "app" &&
+        !singleSel.path.startsWith("virtual://")
     );
     const targetPath =
-      hasRealSelection && selectedEntry
-        ? selectedEntry.path
+      hasRealSelection && singleSel
+        ? singleSel.path
         : listing && !listing.currentPath.startsWith("virtual://")
           ? listing.currentPath
           : null;
@@ -2704,7 +2829,7 @@ export const App: React.FC = () => {
     } catch (err) {
       setError(typeof err === "string" ? err : String(err));
     }
-  }, [listing, selectedEntry]);
+  }, [listing, selectedEntries]);
 
   const handleCopyCurrentPath = useCallback(async () => {
     if (!listing || listing.currentPath.startsWith("virtual://")) return;
@@ -2718,21 +2843,22 @@ export const App: React.FC = () => {
   const handleShowInExplorer = useCallback(async () => {
     if (!isTauriRuntime() || !listing || listing.currentPath.startsWith("virtual://")) return;
     try {
+      const singleSel = selectedEntries.length === 1 ? selectedEntries[0] : null;
       const hasRealSelection = Boolean(
-        selectedEntry &&
-          selectedEntry.entryKind !== "app" &&
-          selectedEntry.entryKind !== "drive" &&
-          !selectedEntry.path.startsWith("virtual://")
+        singleSel &&
+          singleSel.entryKind !== "app" &&
+          singleSel.entryKind !== "drive" &&
+          !singleSel.path.startsWith("virtual://")
       );
-      if (hasRealSelection && selectedEntry) {
-        await invoke("reveal_in_file_manager", { path: selectedEntry.path, select: true });
+      if (hasRealSelection && singleSel) {
+        await invoke("reveal_in_file_manager", { path: singleSel.path, select: true });
       } else {
         await invoke("reveal_in_file_manager", { path: listing.currentPath, select: false });
       }
     } catch (err) {
       setError(typeof err === "string" ? err : String(err));
     }
-  }, [listing, selectedEntry]);
+  }, [listing, selectedEntries]);
 
   const handleRefresh = useCallback(() => {
     if (isSearchMode) {
@@ -2938,16 +3064,18 @@ export const App: React.FC = () => {
               !listingsEqual(listingRef.current, fresh)
             ) {
               updateTab(tabId, (prev) => {
-                const prevSelKey = prev.selectedEntry
-                  ? normalizePathKey(prev.selectedEntry.path)
-                  : null;
-                const preservedSel = prevSelKey
-                  ? (fresh.entries.find((e) => normalizePathKey(e.path) === prevSelKey) ?? null)
-                  : null;
+                const prevKeys = new Set(
+                  prev.selectedEntries.map((e) => normalizePathKey(e.path))
+                );
+                const preservedSel = fresh.entries.filter((e) =>
+                  prevKeys.has(normalizePathKey(e.path))
+                );
                 return {
                   ...prev,
                   listing: fresh,
-                  selectedEntry: preservedSel,
+                  selectedEntries: preservedSel,
+                  selectionAnchorPath:
+                    preservedSel.length > 0 ? prev.selectionAnchorPath : null,
                 };
               });
               setRefreshSeq((n) => n + 1);
@@ -3002,16 +3130,18 @@ export const App: React.FC = () => {
             if (listingsEqual(tab.listing, fresh)) continue;
             updateTab(tab.id, (prev) => {
               if (prev.listing?.currentPath !== "virtual://applications") return prev;
-              const prevSelKey = prev.selectedEntry
-                ? normalizePathKey(prev.selectedEntry.path)
-                : null;
-              const preservedSel = prevSelKey
-                ? (fresh.entries.find((e) => normalizePathKey(e.path) === prevSelKey) ?? null)
-                : null;
+              const prevKeys = new Set(
+                prev.selectedEntries.map((e) => normalizePathKey(e.path))
+              );
+              const preservedSel = fresh.entries.filter((e) =>
+                prevKeys.has(normalizePathKey(e.path))
+              );
               return {
                 ...prev,
                 listing: fresh,
-                selectedEntry: preservedSel,
+                selectedEntries: preservedSel,
+                selectionAnchorPath:
+                  preservedSel.length > 0 ? prev.selectionAnchorPath : null,
               };
             });
           }
@@ -3091,16 +3221,18 @@ export const App: React.FC = () => {
             !listingsEqual(listingRef.current, fresh)
           ) {
             updateTab(tabId, (prev) => {
-              const prevSelKey = prev.selectedEntry
-                ? normalizePathKey(prev.selectedEntry.path)
-                : null;
-              const preservedSel = prevSelKey
-                ? (fresh.entries.find((e) => normalizePathKey(e.path) === prevSelKey) ?? null)
-                : null;
+              const prevKeys = new Set(
+                prev.selectedEntries.map((e) => normalizePathKey(e.path))
+              );
+              const preservedSel = fresh.entries.filter((e) =>
+                prevKeys.has(normalizePathKey(e.path))
+              );
               return {
                 ...prev,
                 listing: fresh,
-                selectedEntry: preservedSel,
+                selectedEntries: preservedSel,
+                selectionAnchorPath:
+                  preservedSel.length > 0 ? prev.selectionAnchorPath : null,
               };
             });
             setRefreshSeq((n) => n + 1);
@@ -3206,10 +3338,17 @@ export const App: React.FC = () => {
       }
 
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "c") {
-        const currentSel = selectedEntryRef.current;
-        if (currentSel && isRenamableEntry(currentSel, isTrashView)) {
+        const currentSels = selectedEntriesRef.current;
+        const copyable = currentSels.filter(
+          (entry) =>
+            entry.entryKind !== "app" &&
+            entry.entryKind !== "drive" &&
+            !entry.path.startsWith("virtual://") &&
+            !entry.path.startsWith("trash://")
+        );
+        if (copyable.length > 0) {
           e.preventDefault();
-          void handleCopyFile(currentSel);
+          void handleCopyFiles(copyable);
           return;
         }
       }
@@ -3223,19 +3362,27 @@ export const App: React.FC = () => {
       }
 
       if (e.key === "Delete" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
-        const currentSel = selectedEntryRef.current;
-        if (currentSel && isRenamableEntry(currentSel, isTrashView)) {
+        const currentSels = selectedEntriesRef.current;
+        const deletable = currentSels.filter((entry) => isRenamableEntry(entry, isTrashView));
+        if (deletable.length > 0) {
           e.preventDefault();
-          void handleDeleteEntry(currentSel);
+          void handleDeleteEntries(deletable);
           return;
         }
       }
 
       if (e.key === "F2" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
-        const currentSel = selectedEntryRef.current;
-        if (isRenamableEntry(currentSel, isTrashView)) {
+        const currentSels = selectedEntriesRef.current;
+        if (currentSels.length === 1 && isRenamableEntry(currentSels[0], isTrashView)) {
           e.preventDefault();
-          handleStartRename(currentSel);
+          handleStartRename(currentSels[0]);
+          return;
+        }
+      }
+
+      if (e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        if (!renamingPathRef.current && selectedEntriesRef.current.length > 0) {
+          setSelectedEntry(null);
           return;
         }
       }
@@ -3254,9 +3401,9 @@ export const App: React.FC = () => {
     goToPathOpen,
     handleBack,
     handleCloseTab,
-    handleCopyFile,
+    handleCopyFiles,
     handleCycleTab,
-    handleDeleteEntry,
+    handleDeleteEntries,
     handleForward,
     handleNewTab,
     handleOpenSearch,
@@ -3266,6 +3413,7 @@ export const App: React.FC = () => {
     isSearchMode,
     isTrashView,
     missingFavorite,
+    setSelectedEntry,
     settingsOpen,
   ]);
 
@@ -3334,7 +3482,7 @@ export const App: React.FC = () => {
           viewMode={viewMode}
           sortConfig={sortConfig}
           showHidden={showHidden}
-          selectedEntry={selectedEntry}
+          selectedEntries={selectedEntries}
           useWindowsWindowControls={settings.useWindowsWindowControls}
           isWindowMaximized={isWindowMaximized}
           onBack={() => void handleBack()}
@@ -3342,16 +3490,23 @@ export const App: React.FC = () => {
           onChangeViewMode={handleChangeViewMode}
           onChangeSort={handleChangeSort}
           onShareWithOs={(entry) => void handleShareWithOs(entry)}
-          onCopyFile={(entry) => void handleCopyFile(entry)}
-          onCopyPath={(entry) => void handleCopyPath(entry)}
+          onCopyFiles={(entries) => void handleCopyFiles(entries)}
+          onCopyPaths={(entries) => void handleCopyPaths(entries)}
           onNewTab={handleNewTab}
           onOpenInNewTab={(p) => void openFolderInNewTab(p)}
+          onOpenFoldersInNewTabs={(entries) => void handleOpenFoldersInNewTabs(entries)}
           tabBarVisible={showTabBar}
           canToggleTabBar={tabs.length === 1}
           onToggleTabBar={() => setTabBarPinned((prev) => !prev)}
           onNewFolder={() => void handleNewFolder()}
-          canRenameSelected={isRenamableEntry(selectedEntry, isTrashView)}
-          onRename={() => handleStartRename(selectedEntry)}
+          canRenameSelected={
+            selectedEntries.length === 1 && isRenamableEntry(selectedEntries[0], isTrashView)
+          }
+          onRename={() => {
+            if (selectedEntries.length === 1) {
+              handleStartRename(selectedEntries[0]);
+            }
+          }}
           onGoToPath={() => setGoToPathOpen(true)}
           onToggleShowHidden={handleToggleShowHidden}
           onOpenInTerminal={() => void handleOpenInTerminal()}
@@ -3400,7 +3555,8 @@ export const App: React.FC = () => {
                 : listing?.breadcrumbs ?? []
           }
           homePath={listing?.homePath ?? locations?.homePath ?? ""}
-          selectedPath={selectedEntry?.path ?? null}
+          selectedEntries={selectedEntries}
+          selectionAnchorPath={selectionAnchorPath}
           viewMode={viewMode}
           sortConfig={sortConfig}
           showHidden={showHidden}
@@ -3416,10 +3572,16 @@ export const App: React.FC = () => {
               : (listing?.emptyMessage ?? null)
           }
           onSelect={setSelectedEntry}
+          onSelectEntries={setSelection}
           onOpenFolder={(p) => void navigateTo(p)}
           onOpenFolderInNewTab={(p) => void openFolderInNewTab(p)}
+          onOpenFoldersInNewTabs={(entries) => void handleOpenFoldersInNewTabs(entries)}
           onOpenItem={(entry) => void handleOpenItem(entry)}
+          onOpenItems={(entries) => void handleOpenItems(entries)}
           onContextMenu={(entry) => void handleContextMenu(entry)}
+          onCopyFiles={(entries) => void handleCopyFiles(entries)}
+          onCopyPaths={(entries) => void handleCopyPaths(entries)}
+          onDeleteEntries={(entries) => void handleDeleteEntries(entries)}
           onChangeSort={handleChangeSort}
           onExpandedPathsChange={handleExpandedPathsChange}
           onColumnPathsChange={handleColumnPathsChange}
@@ -3478,20 +3640,28 @@ export const App: React.FC = () => {
           aria-hidden="true"
         >
           <FileIcon
-            name={inAppDrag.entry.name}
-            isDir={inAppDrag.entry.isDir}
-            entryKind={inAppDrag.entry.entryKind}
-            extension={inAppDrag.entry.extension}
-            iconDataUrl={inAppDrag.entry.iconDataUrl}
+            name={inAppDrag.primaryEntry.name}
+            isDir={inAppDrag.primaryEntry.isDir}
+            entryKind={inAppDrag.primaryEntry.entryKind}
+            extension={inAppDrag.primaryEntry.extension}
+            iconDataUrl={inAppDrag.primaryEntry.iconDataUrl}
             size={18}
           />
-          <span className="folder-drag-ghost-label">{inAppDrag.entry.name}</span>
+          <span className="folder-drag-ghost-label">
+            {inAppDrag.entries.length > 1
+              ? `${inAppDrag.entries.length} items`
+              : inAppDrag.primaryEntry.name}
+          </span>
+          {inAppDrag.entries.length > 1 && (
+            <span className="folder-drag-ghost-count">{inAppDrag.entries.length}</span>
+          )}
           {inAppDrag.dropState === "accept" && (
             <span className="folder-drag-ghost-badge">+</span>
           )}
           {inAppDrag.dropTargetFolderName && (
             <span className="folder-drag-ghost-move-hint">
-              Move to {inAppDrag.dropTargetFolderName}
+              Move {inAppDrag.entries.length > 1 ? `${inAppDrag.entries.length} items ` : ""}to{" "}
+              {inAppDrag.dropTargetFolderName}
             </span>
           )}
         </div>
