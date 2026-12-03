@@ -3267,3 +3267,66 @@ body.is-dragging-folder-blocked * {
   background: rgba(10, 132, 255, 0.24);
   color: #6cb4ff;
 }
+
+.folder-drag-ghost-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent, #0063e1);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* Marquee (rubber-band) cursor selection rectangle */
+body.is-marquee-selecting {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default !important;
+}
+
+.selection-marquee {
+  position: fixed;
+  z-index: 1500;
+  pointer-events: none;
+  background: rgba(0, 99, 225, 0.14);
+  border: 1px solid rgba(0, 99, 225, 0.58);
+  border-radius: 2px;
+  box-sizing: border-box;
+}
+
+:root[data-theme="dark"] .selection-marquee {
+  background: rgba(10, 132, 255, 0.22);
+  border-color: rgba(10, 132, 255, 0.68);
+}
+
+/* Multi-selection simplified context menu header & destructive item */
+.bg-context-menu-header {
+  padding: 4px 10px 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary, #6e6e73);
+  user-select: none;
+}
+
+:root[data-theme="dark"] .bg-context-menu-header {
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.bg-context-menu-item.destructive {
+  color: #d70015;
+}
+
+:root[data-theme="dark"] .bg-context-menu-item.destructive {
+  color: #ff6961;
+}
+
+.bg-context-menu-item.destructive:hover:not(:disabled) {
+  background: #d70015;
+  color: #ffffff;
+}

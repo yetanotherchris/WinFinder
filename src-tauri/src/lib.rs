@@ -2706,15 +2706,20 @@ mod win_shell {
         }
     }
 
-    pub fn copy_file_to_clipboard(path: &str) -> Result<(), String> {
+    pub fn copy_files_to_clipboard(paths: &[String]) -> Result<(), String> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
 
-        let wide: Vec<u16> = OsStr::new(path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .chain(std::iter::once(0)) // double null-terminated
-            .collect();
+        if paths.is_empty() {
+            return Err("No items to copy.".to_string());
+        }
+
+        let mut wide: Vec<u16> = Vec::new();
+        for path in paths {
+            wide.extend(OsStr::new(path).encode_wide());
+            wide.push(0);
+        }
+        wide.push(0); // double null-terminated
 
         let header_size = size_of::<DROPFILES>();
         let total_bytes = header_size + wide.len() * size_of::<u16>();
@@ -2748,7 +2753,7 @@ mod win_shell {
 
             if set_res.is_err() {
                 let _ = GlobalFree(Some(hglobal));
-                return Err("Failed to copy file to clipboard".to_string());
+                return Err("Failed to copy files to clipboard".to_string());
             }
         }
 
@@ -3116,15 +3121,20 @@ mod win_shell {
         }
     }
 
-    pub fn move_to_recycle_bin(path: &str) -> Result<(), String> {
+    pub fn move_items_to_recycle_bin(paths: &[String]) -> Result<(), String> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
 
-        let wide: Vec<u16> = OsStr::new(path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .chain(std::iter::once(0))
-            .collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+
+        let mut wide: Vec<u16> = Vec::new();
+        for path in paths {
+            wide.extend(OsStr::new(path).encode_wide());
+            wide.push(0);
+        }
+        wide.push(0);
 
         let mut op = SHFILEOPSTRUCTW {
             hwnd: HWND(std::ptr::null_mut()),
@@ -3139,7 +3149,7 @@ mod win_shell {
 
         let code = unsafe { SHFileOperationW(&mut op) };
         if code != 0 {
-            return Err(format!("Failed to move item to Recycle Bin (error {})", code));
+            return Err(format!("Failed to move items to Recycle Bin (error {})", code));
         }
         if op.fAnyOperationsAborted.as_bool() {
             return Err("Delete operation was cancelled.".to_string());
@@ -4095,18 +4105,29 @@ static FALLBACK_CLIPBOARD: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::
 
 #[tauri::command]
 fn copy_file_to_clipboard(path: String) -> Result<(), String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("virtual://")
-        || trimmed.starts_with("app://")
-        || trimmed.starts_with("trash://")
-    {
-        return Err("This item cannot be copied.".to_string());
+    copy_files_to_clipboard(vec![path])
+}
+
+#[tauri::command]
+fn copy_files_to_clipboard(paths: Vec<String>) -> Result<(), String> {
+    let valid: Vec<String> = paths
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|trimmed| {
+            !trimmed.is_empty()
+                && !trimmed.starts_with("virtual://")
+                && !trimmed.starts_with("app://")
+                && !trimmed.starts_with("trash://")
+        })
+        .collect();
+
+    if valid.is_empty() {
+        return Err("These items cannot be copied.".to_string());
     }
 
     #[cfg(target_os = "windows")]
     {
-        win_shell::copy_file_to_clipboard(trimmed)
+        win_shell::copy_files_to_clipboard(&valid)
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -4114,7 +4135,7 @@ fn copy_file_to_clipboard(path: String) -> Result<(), String> {
         let store = FALLBACK_CLIPBOARD.get_or_init(|| Mutex::new(Vec::new()));
         let mut guard = store.lock().unwrap();
         guard.clear();
-        guard.push(trimmed.to_string());
+        guard.extend(valid);
         Ok(())
     }
 }
@@ -4320,24 +4341,38 @@ async fn paste_from_clipboard(destination_dir: String) -> Result<Vec<String>, St
 
 #[tauri::command]
 async fn delete_item(path: String) -> Result<(), String> {
-    let trimmed = path.trim().to_string();
-    if trimmed.is_empty()
-        || trimmed.starts_with("virtual://")
-        || trimmed.starts_with("app://")
-        || trimmed.starts_with("trash://")
-    {
-        return Err("This item cannot be deleted.".to_string());
+    delete_items(vec![path]).await
+}
+
+#[tauri::command]
+async fn delete_items(paths: Vec<String>) -> Result<(), String> {
+    let valid: Vec<String> = paths
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|trimmed| {
+            !trimmed.is_empty()
+                && !trimmed.starts_with("virtual://")
+                && !trimmed.starts_with("app://")
+                && !trimmed.starts_with("trash://")
+        })
+        .collect();
+
+    if valid.is_empty() {
+        return Err("These items cannot be deleted.".to_string());
     }
 
     tauri::async_runtime::spawn_blocking(move || {
-        let target = Path::new(&trimmed);
-        if fs::symlink_metadata(target).is_err() {
-            return Err("The item to delete could not be found.".to_string());
+        let existing: Vec<String> = valid
+            .into_iter()
+            .filter(|p| fs::symlink_metadata(Path::new(p)).is_ok())
+            .collect();
+        if existing.is_empty() {
+            return Err("The items to delete could not be found.".to_string());
         }
 
         #[cfg(target_os = "windows")]
         {
-            win_shell::move_to_recycle_bin(&trimmed)
+            win_shell::move_items_to_recycle_bin(&existing)
         }
 
         #[cfg(target_os = "macos")]
@@ -4347,7 +4382,10 @@ async fn delete_item(path: String) -> Result<(), String> {
                 .ok_or_else(|| "Could not locate Trash folder.".to_string())?;
             fs::create_dir_all(&trash_dir)
                 .map_err(|e| format!("Could not access Trash folder: {}", e))?;
-            move_fs_item_to_dir(target, &trash_dir, true).map(|_| ())
+            for p in &existing {
+                move_fs_item_to_dir(Path::new(p), &trash_dir, true)?;
+            }
+            Ok(())
         }
 
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -4357,7 +4395,10 @@ async fn delete_item(path: String) -> Result<(), String> {
                 .ok_or_else(|| "Could not locate Trash folder.".to_string())?;
             fs::create_dir_all(&trash_dir)
                 .map_err(|e| format!("Could not access Trash folder: {}", e))?;
-            move_fs_item_to_dir(target, &trash_dir, true).map(|_| ())
+            for p in &existing {
+                move_fs_item_to_dir(Path::new(p), &trash_dir, true)?;
+            }
+            Ok(())
         }
     })
     .await
@@ -4366,22 +4407,60 @@ async fn delete_item(path: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn move_item(source_path: String, destination_dir: String) -> Result<String, String> {
-    let src_trimmed = source_path.trim().to_string();
+    let mut moved = move_items(vec![source_path], destination_dir).await?;
+    moved
+        .pop()
+        .ok_or_else(|| "Move failed.".to_string())
+}
+
+#[tauri::command]
+async fn move_items(
+    source_paths: Vec<String>,
+    destination_dir: String,
+) -> Result<Vec<String>, String> {
     let dest_trimmed = destination_dir.trim().to_string();
-    if src_trimmed.is_empty()
-        || src_trimmed.starts_with("virtual://")
-        || src_trimmed.starts_with("app://")
-        || src_trimmed.starts_with("trash://")
-    {
-        return Err("This item cannot be moved.".to_string());
-    }
     if dest_trimmed.is_empty() || dest_trimmed.starts_with("virtual://") {
         return Err("Cannot move items into this location.".to_string());
     }
 
+    let valid: Vec<String> = source_paths
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|src| {
+            !src.is_empty()
+                && !src.starts_with("virtual://")
+                && !src.starts_with("app://")
+                && !src.starts_with("trash://")
+        })
+        .collect();
+
+    if valid.is_empty() {
+        return Err("These items cannot be moved.".to_string());
+    }
+
     tauri::async_runtime::spawn_blocking(move || {
-        let moved = move_fs_item_to_dir(Path::new(&src_trimmed), Path::new(&dest_trimmed), false)?;
-        Ok(moved.to_string_lossy().into_owned())
+        let dest_path = Path::new(&dest_trimmed);
+        let mut moved = Vec::with_capacity(valid.len());
+        let mut first_err: Option<String> = None;
+
+        for src in &valid {
+            match move_fs_item_to_dir(Path::new(src), dest_path, false) {
+                Ok(target) => moved.push(target.to_string_lossy().into_owned()),
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            if moved.is_empty() {
+                return Err(err);
+            }
+        }
+
+        Ok(moved)
     })
     .await
     .map_err(|e| format!("Move failed: {}", e))?
@@ -5485,9 +5564,12 @@ pub fn run() {
             open_item,
             show_context_menu,
             copy_file_to_clipboard,
+            copy_files_to_clipboard,
             paste_from_clipboard,
             delete_item,
+            delete_items,
             move_item,
+            move_items,
             reveal_in_file_manager,
             create_new_folder,
             create_new_file,

@@ -35,7 +35,7 @@ interface ToolbarProps {
   viewMode: ViewMode;
   sortConfig: SortConfig;
   showHidden: boolean;
-  selectedEntry: FileEntry | null;
+  selectedEntries: FileEntry[];
   useWindowsWindowControls: boolean;
   isWindowMaximized: boolean;
   onBack: () => void;
@@ -43,10 +43,11 @@ interface ToolbarProps {
   onChangeViewMode: (mode: ViewMode) => void;
   onChangeSort: (next: SortConfig) => void;
   onShareWithOs: (entry: FileEntry) => void;
-  onCopyFile: (entry: FileEntry) => void;
-  onCopyPath: (entry: FileEntry) => void;
+  onCopyFiles: (entries: FileEntry[]) => void;
+  onCopyPaths: (entries: FileEntry[]) => void;
   onNewTab: () => void;
   onOpenInNewTab: (path: string) => void;
+  onOpenFoldersInNewTabs: (entries: FileEntry[]) => void;
   tabBarVisible: boolean;
   canToggleTabBar: boolean;
   onToggleTabBar: () => void;
@@ -87,7 +88,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   viewMode,
   sortConfig,
   showHidden,
-  selectedEntry,
+  selectedEntries,
   useWindowsWindowControls,
   isWindowMaximized,
   onBack,
@@ -95,10 +96,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onChangeViewMode,
   onChangeSort,
   onShareWithOs,
-  onCopyFile,
-  onCopyPath,
+  onCopyFiles,
+  onCopyPaths,
   onNewTab,
   onOpenInNewTab,
+  onOpenFoldersInNewTabs,
   tabBarVisible,
   canToggleTabBar,
   onToggleTabBar,
@@ -160,18 +162,26 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
   // Close share menu if selection disappears
   useEffect(() => {
-    if (!selectedEntry) {
+    if (selectedEntries.length === 0) {
       setShareMenuOpen(false);
     }
-  }, [selectedEntry]);
+  }, [selectedEntries.length]);
+
+  const singleSelectedEntry = selectedEntries.length === 1 ? selectedEntries[0] : null;
+  const realFsItems = selectedEntries.filter(
+    (item) =>
+      item.entryKind !== "app" &&
+      !item.path.startsWith("virtual://") &&
+      !item.path.startsWith("trash://")
+  );
+  const copyableItems = realFsItems.filter((item) => item.entryKind !== "drive");
+  const selectedFolders = selectedEntries.filter((item) => item.isDir);
+  const allSelectedAreFolders =
+    selectedEntries.length > 0 && selectedFolders.length === selectedEntries.length;
 
   const isRealDirectory = Boolean(currentPath && !currentPath.startsWith("virtual://"));
-  const isRealFsItem = Boolean(
-    selectedEntry &&
-      selectedEntry.entryKind !== "app" &&
-      !selectedEntry.path.startsWith("virtual://")
-  );
-  const canShareFile = Boolean(selectedEntry && selectedEntry.entryKind === "file");
+  const isRealFsItem = realFsItems.length > 0;
+  const canShareFile = Boolean(singleSelectedEntry && singleSelectedEntry.entryKind === "file");
 
   const handleSelectField = (field: SortField) => {
     if (sortConfig.field === field) {
@@ -376,7 +386,13 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               setActionsMenuOpen(false);
               setShareMenuOpen((prev) => !prev);
             }}
-            title={isRealFsItem ? "Share selected item" : "Select a file or folder to share"}
+            title={
+              isRealFsItem
+                ? selectedEntries.length > 1
+                  ? `Share or copy ${selectedEntries.length} selected items`
+                  : "Share selected item"
+                : "Select a file or folder to share"
+            }
             aria-label="Share"
             aria-expanded={shareMenuOpen}
             aria-haspopup="menu"
@@ -384,10 +400,19 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <Share size={15} strokeWidth={1.75} />
           </button>
 
-          {shareMenuOpen && selectedEntry && isRealFsItem && (
+          {shareMenuOpen && isRealFsItem && (
             <div className="sort-popover share-popover" role="menu" aria-label="Share options">
-              <div className="sort-menu-label share-item-header" title={selectedEntry.name}>
-                {selectedEntry.name}
+              <div
+                className="sort-menu-label share-item-header"
+                title={
+                  selectedEntries.length > 1
+                    ? `${selectedEntries.length} items selected`
+                    : (singleSelectedEntry?.name ?? "")
+                }
+              >
+                {selectedEntries.length > 1
+                  ? `${selectedEntries.length} items selected`
+                  : (singleSelectedEntry?.name ?? "")}
               </div>
 
               <button
@@ -397,7 +422,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 disabled={!canShareFile}
                 onClick={() => {
                   setShareMenuOpen(false);
-                  onShareWithOs(selectedEntry);
+                  if (singleSelectedEntry) {
+                    onShareWithOs(singleSelectedEntry);
+                  }
                 }}
               >
                 <span className="sort-check-slot">
@@ -412,16 +439,22 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 type="button"
                 role="menuitem"
                 className="sort-menu-item"
-                disabled={selectedEntry.entryKind === "drive"}
+                disabled={copyableItems.length === 0}
                 onClick={() => {
                   setShareMenuOpen(false);
-                  onCopyFile(selectedEntry);
+                  onCopyFiles(copyableItems);
                 }}
               >
                 <span className="sort-check-slot">
                   <Copy size={13} strokeWidth={2} />
                 </span>
-                <span>{selectedEntry.isDir ? "Copy Folder" : "Copy File"}</span>
+                <span>
+                  {copyableItems.length > 1
+                    ? `Copy ${copyableItems.length} Items`
+                    : singleSelectedEntry?.isDir
+                      ? "Copy Folder"
+                      : "Copy File"}
+                </span>
               </button>
 
               <button
@@ -430,13 +463,13 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 className="sort-menu-item"
                 onClick={() => {
                   setShareMenuOpen(false);
-                  onCopyPath(selectedEntry);
+                  onCopyPaths(realFsItems);
                 }}
               >
                 <span className="sort-check-slot">
                   <Link size={13} strokeWidth={2} />
                 </span>
-                <span>Copy Path</span>
+                <span>{realFsItems.length > 1 ? `Copy ${realFsItems.length} Paths` : "Copy Path"}</span>
               </button>
             </div>
           )}
@@ -487,11 +520,13 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 type="button"
                 role="menuitem"
                 className="sort-menu-item"
-                disabled={!selectedEntry?.isDir && !currentPath}
+                disabled={!allSelectedAreFolders && !currentPath}
                 onClick={() => {
                   setActionsMenuOpen(false);
-                  if (selectedEntry?.isDir) {
-                    onOpenInNewTab(selectedEntry.path);
+                  if (allSelectedAreFolders && selectedFolders.length > 1) {
+                    onOpenFoldersInNewTabs(selectedFolders);
+                  } else if (singleSelectedEntry?.isDir) {
+                    onOpenInNewTab(singleSelectedEntry.path);
                   } else if (currentPath) {
                     onOpenInNewTab(currentPath);
                   }
@@ -501,7 +536,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                   <FolderOpen size={13} strokeWidth={2} />
                 </span>
                 <span className="menu-item-label">
-                  {selectedEntry?.isDir ? "Open in New Tab" : "Duplicate Tab"}
+                  {allSelectedAreFolders && selectedFolders.length > 1
+                    ? `Open ${selectedFolders.length} Folders in New Tabs`
+                    : singleSelectedEntry?.isDir
+                      ? "Open in New Tab"
+                      : "Duplicate Tab"}
                 </span>
               </button>
 
