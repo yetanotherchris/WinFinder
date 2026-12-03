@@ -36,3 +36,5 @@ Add multi-item selection across Finder views using cursor rubber-band (marquee) 
 
 ## Amendments
 - Also added `Shift+ArrowLeft`/`Shift+ArrowRight` range extension in Gallery view.
+- Flattened inner border-radius between consecutive selected rows in List and Columns views so multi-selected blocks render as a single continuous highlight without corner notches.
+- Enabled cursor marquee selection directly inside `.list-body` in List view when dragging from empty row whitespace or metadata columns (Date Modified, Size, Kind, Path), while keeping item drag-and-drop active on the row icon and filename text.

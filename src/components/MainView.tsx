@@ -529,7 +529,10 @@ export const MainView: React.FC<MainViewProps> = ({
     }
   };
 
-  const getItemDragProps = (entry: FileEntry): React.HTMLAttributes<HTMLElement> => {
+  const getItemDragProps = (
+    entry: FileEntry,
+    isListRow = false
+  ): React.HTMLAttributes<HTMLElement> => {
     const dropAttrs: Record<string, string> = isDroppableFolder(entry)
       ? {
           "data-drop-folder-path": entry.path,
@@ -543,7 +546,12 @@ export const MainView: React.FC<MainViewProps> = ({
       ...dropAttrs,
       onPointerDown: (e: React.PointerEvent) => {
         if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
-        if ((e.target as HTMLElement | null)?.closest(".list-disclosure-btn")) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest(".list-disclosure-btn")) return;
+        if (isListRow && !target?.closest(".list-icon-slot, .list-name-text")) {
+          // In List view, dragging from empty row space or metadata columns starts marquee selection
+          return;
+        }
         onStartItemDrag?.(entry, e);
       },
     } as React.HTMLAttributes<HTMLElement>;
@@ -607,17 +615,17 @@ export const MainView: React.FC<MainViewProps> = ({
     downEvent: React.PointerEvent<HTMLElement>,
     scopeEl: HTMLElement,
     orderedEntries: FileEntry[],
-    onBeforeSelect?: () => void
+    onBeforeSelect?: () => void,
+    options?: { allowListRowWhitespace?: boolean }
   ) => {
     if (downEvent.button !== 0 || renamingPath || loading || orderedEntries.length === 0) {
       return;
     }
     const target = downEvent.target as HTMLElement | null;
-    if (
-      target?.closest(
-        ".icon-tile, .list-row, .miller-row, .gallery-thumb, .list-header, .col-resize-handle, .miller-resize-handle, .bg-context-menu, button, input, a"
-      )
-    ) {
+    const blockedSelector = options?.allowListRowWhitespace
+      ? ".list-icon-slot, .list-name-text, .list-disclosure-btn, .list-header, .col-resize-handle, .bg-context-menu, button, input, a"
+      : ".icon-tile, .list-row, .miller-row, .gallery-thumb, .list-header, .col-resize-handle, .miller-resize-handle, .bg-context-menu, button, input, a";
+    if (target?.closest(blockedSelector)) {
       return;
     }
     // Ignore clicks on scrollbars
@@ -1807,7 +1815,16 @@ export const MainView: React.FC<MainViewProps> = ({
               </div>
             </div>
 
-            <div className="list-body" role="rowgroup" onClick={handleCanvasClick}>
+            <div
+              className="list-body"
+              role="rowgroup"
+              onClick={handleCanvasClick}
+              onPointerDown={(e) =>
+                startMarqueeSelection(e, e.currentTarget, flatListEntryItems, undefined, {
+                  allowListRowWhitespace: true,
+                })
+              }
+            >
               {flatListRows.map((row, idx) => {
                 if (row.kind === "status") {
                   return (
@@ -1851,7 +1868,7 @@ export const MainView: React.FC<MainViewProps> = ({
                     style={listGridStyle}
                     data-selectable-path={entry.path}
                     className={`list-row ${idx % 2 === 1 ? "alt" : ""} ${isSelected ? "selected" : ""} ${isRenaming ? "is-renaming" : ""} ${isDropTarget(entry.path) ? "is-drop-target" : ""}`}
-                    {...getItemDragProps(entry)}
+                    {...getItemDragProps(entry, true)}
                     onClick={(e) => {
                       e.stopPropagation();
                       if (isRenaming) return;
@@ -2536,8 +2553,6 @@ export const MainView: React.FC<MainViewProps> = ({
         onPointerDown={(e) => {
           if (viewMode === "icons") {
             startMarqueeSelection(e, e.currentTarget, sortedEntries);
-          } else if (viewMode === "list") {
-            startMarqueeSelection(e, e.currentTarget, flatListEntryItems);
           }
         }}
         onContextMenu={(e) => openBackgroundContextMenu(e, currentPath)}

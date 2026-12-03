@@ -1083,6 +1083,16 @@ body.is-dragging-folder-blocked * {
   color: #ffffff;
 }
 
+.list-row.selected:has(+ .list-row.selected) {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.list-row.selected + .list-row.selected {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
 .list-cell {
   padding: 0 8px;
   overflow: hidden;
@@ -1240,6 +1250,17 @@ body.is-dragging-folder-blocked * {
 .miller-row.selected {
   background: var(--selection-blue);
   color: #ffffff;
+}
+
+.miller-row.selected:has(+ .miller-row.selected) {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.miller-row.selected + .miller-row.selected {
+  margin-top: -1px;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
 }
 
 .miller-icon-slot {
