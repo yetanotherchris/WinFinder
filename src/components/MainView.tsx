@@ -22,6 +22,7 @@ import {
   RefreshCw,
   Terminal,
   Copy,
+  Scissors,
   FolderOpen,
   Link,
   ExternalLink,
@@ -97,8 +98,10 @@ interface MainViewProps {
   onOpenItems?: (entries: FileEntry[]) => void;
   onContextMenu: (entry: FileEntry) => void;
   onCopyFiles?: (entries: FileEntry[]) => void;
+  onCutFiles?: (entries: FileEntry[]) => void;
   onCopyPaths?: (entries: FileEntry[]) => void;
   onDeleteEntries?: (entries: FileEntry[]) => void;
+  cutPathKeys?: Set<string>;
   onChangeSort: (next: SortConfig) => void;
   onExpandedPathsChange: (paths: string[]) => void;
   onColumnPathsChange: (paths: string[]) => void;
@@ -281,8 +284,10 @@ export const MainView: React.FC<MainViewProps> = ({
   onOpenItems,
   onContextMenu,
   onCopyFiles,
+  onCutFiles,
   onCopyPaths,
   onDeleteEntries,
+  cutPathKeys,
   onChangeSort,
   onExpandedPathsChange,
   onColumnPathsChange,
@@ -433,6 +438,9 @@ export const MainView: React.FC<MainViewProps> = ({
   const isDropTarget = (folderPath: string): boolean =>
     dropTargetFolderPath !== null &&
     normalizePathKey(dropTargetFolderPath) === normalizePathKey(folderPath);
+
+  const isCutEntry = (entryPath: string): boolean =>
+    Boolean(cutPathKeys && cutPathKeys.size > 0 && cutPathKeys.has(normalizePathKey(entryPath)));
 
   const isRenamingEntry = (entry: FileEntry): boolean =>
     renamingPath !== null && normalizePathKey(renamingPath) === normalizePathKey(entry.path);
@@ -1816,8 +1824,18 @@ export const MainView: React.FC<MainViewProps> = ({
             </div>
 
             <div
-              className="list-body"
+              className={`list-body ${!isSearchView && !isTrashView && currentPath && !currentPath.startsWith("virtual://") && isDropTarget(currentPath) ? "is-drop-target" : ""}`}
               role="rowgroup"
+              data-drop-folder-path={
+                !isSearchView && !isTrashView && currentPath && !currentPath.startsWith("virtual://")
+                  ? currentPath
+                  : undefined
+              }
+              data-drop-folder-name={
+                !isSearchView && !isTrashView && currentPath && !currentPath.startsWith("virtual://")
+                  ? breadcrumbs[breadcrumbs.length - 1]?.name
+                  : undefined
+              }
               onClick={handleCanvasClick}
               onPointerDown={(e) =>
                 startMarqueeSelection(e, e.currentTarget, flatListEntryItems, undefined, {
@@ -1867,7 +1885,7 @@ export const MainView: React.FC<MainViewProps> = ({
                     tabIndex={0}
                     style={listGridStyle}
                     data-selectable-path={entry.path}
-                    className={`list-row ${idx % 2 === 1 ? "alt" : ""} ${isSelected ? "selected" : ""} ${isRenaming ? "is-renaming" : ""} ${isDropTarget(entry.path) ? "is-drop-target" : ""}`}
+                    className={`list-row ${idx % 2 === 1 ? "alt" : ""} ${isSelected ? "selected" : ""} ${isRenaming ? "is-renaming" : ""} ${isDropTarget(entry.path) ? "is-drop-target" : ""} ${isCutEntry(entry.path) ? "is-cut" : ""}`}
                     {...getItemDragProps(entry, true)}
                     onClick={(e) => {
                       e.stopPropagation();
@@ -1990,7 +2008,19 @@ export const MainView: React.FC<MainViewProps> = ({
                 style={{ width: `${colWidth}px`, minWidth: `${colWidth}px` }}
               >
                 <div
-                  className="miller-column-scroll"
+                  className={`miller-column-scroll ${col.path && !col.path.startsWith("virtual://") && isDropTarget(col.path) ? "is-drop-target" : ""}`}
+                  onClick={(e) => {
+                    const el = e.target as HTMLElement | null;
+                    if (e.target === e.currentTarget || el?.classList.contains("miller-empty")) {
+                      setColumnPreview(null);
+                      if (colIdx < allMillerColumns.length - 1) {
+                        const nextSubCols = subColumns.slice(0, colIdx);
+                        setSubColumns(nextSubCols);
+                        onColumnPathsChange(nextSubCols.map((c) => c.path));
+                      }
+                      onSelect(null);
+                    }
+                  }}
                   onPointerDown={(e) =>
                     startMarqueeSelection(e, e.currentTarget, col.entries, () => {
                       setColumnPreview(null);
@@ -2060,7 +2090,7 @@ export const MainView: React.FC<MainViewProps> = ({
                           key={entry.path}
                           type="button"
                           data-selectable-path={entry.path}
-                          className={`miller-row ${isSelected ? "selected" : ""} ${isTrail && !isSelected ? "trail" : ""} ${isDropTarget(entry.path) ? "is-drop-target" : ""}`}
+                          className={`miller-row ${isSelected ? "selected" : ""} ${isTrail && !isSelected ? "trail" : ""} ${isDropTarget(entry.path) ? "is-drop-target" : ""} ${isCutEntry(entry.path) ? "is-cut" : ""}`}
                           {...getItemDragProps(entry)}
                           onClick={(e) => {
                             if (e.shiftKey) {
@@ -2264,7 +2294,7 @@ export const MainView: React.FC<MainViewProps> = ({
                   role="option"
                   aria-selected={isSelected}
                   data-selectable-path={entry.path}
-                  className={`gallery-thumb ${isSelected ? "selected" : ""} ${isDropTarget(entry.path) ? "is-drop-target" : ""}`}
+                  className={`gallery-thumb ${isSelected ? "selected" : ""} ${isDropTarget(entry.path) ? "is-drop-target" : ""} ${isCutEntry(entry.path) ? "is-cut" : ""}`}
                   {...getItemDragProps(entry)}
                   onClick={(e) => {
                     if (e.shiftKey) {
@@ -2367,7 +2397,7 @@ export const MainView: React.FC<MainViewProps> = ({
               key={entry.path}
               type="button"
               data-selectable-path={entry.path}
-              className={`icon-tile ${isSelected ? "selected" : ""} ${isDropTarget(entry.path) ? "is-drop-target" : ""}`}
+              className={`icon-tile ${isSelected ? "selected" : ""} ${isDropTarget(entry.path) ? "is-drop-target" : ""} ${isCutEntry(entry.path) ? "is-cut" : ""}`}
               {...getItemDragProps(entry)}
               onClick={(e) => {
                 e.stopPropagation();
@@ -2692,6 +2722,21 @@ export const MainView: React.FC<MainViewProps> = ({
                   <Copy size={14} strokeWidth={1.8} />
                   <span>Copy {count} Items</span>
                   <span className="bg-context-menu-shortcut">Ctrl+C</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="bg-context-menu-item"
+                  disabled={deletableItems.length === 0}
+                  onClick={() => {
+                    const targets = [...deletableItems];
+                    setMultiMenu(null);
+                    onCutFiles?.(targets);
+                  }}
+                >
+                  <Scissors size={14} strokeWidth={1.8} />
+                  <span>Cut {count} Items</span>
+                  <span className="bg-context-menu-shortcut">Ctrl+X</span>
                 </button>
                 <button
                   type="button"
