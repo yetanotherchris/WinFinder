@@ -2669,6 +2669,53 @@ body.is-dragging-folder-blocked * {
   min-width: 72px;
 }
 
+.settings-about-body {
+  gap: 8px;
+}
+
+.settings-about-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 16px 16px;
+}
+
+.settings-about-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.settings-about-version {
+  font-size: 13px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+
+.settings-about-link {
+  font-size: 13px;
+  color: var(--accent-blue);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  word-break: break-all;
+  cursor: pointer;
+  user-select: text;
+  transition: opacity 0.12s ease;
+}
+
+.settings-about-link:hover {
+  opacity: 0.8;
+}
+
+.settings-about-link:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
 /* ==================== TOOLBAR SEARCH INPUT ==================== */
 .toolbar-search-box {
   display: inline-flex;

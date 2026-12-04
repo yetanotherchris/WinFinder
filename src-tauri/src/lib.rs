@@ -4109,6 +4109,54 @@ fn open_item(path: String, entry_kind: String) -> Result<(), String> {
     }
 }
 
+fn validate_external_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http:// and https:// URLs can be opened.".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Invalid URL.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let safe_url = validate_external_url(&url)?;
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        Command::new("explorer.exe")
+            .arg(&safe_url)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {}", e))?;
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ContextMenuResult {
@@ -5670,6 +5718,7 @@ pub fn run() {
             list_directory,
             search_directory,
             open_item,
+            open_external_url,
             show_context_menu,
             copy_file_to_clipboard,
             copy_files_to_clipboard,
@@ -6853,5 +6902,22 @@ mod tests {
             r"C:\".to_string(),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn validate_external_url_allows_http_https_and_rejects_others() {
+        assert_eq!(
+            validate_external_url("https://github.com/yetanotherchris/WinFinder").unwrap(),
+            "https://github.com/yetanotherchris/WinFinder"
+        );
+        assert_eq!(
+            validate_external_url("  http://example.com/path  ").unwrap(),
+            "http://example.com/path"
+        );
+        assert!(validate_external_url("").is_err());
+        assert!(validate_external_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("https://example.com/has space").is_err());
+        assert!(validate_external_url("https://example.com/\nnewline").is_err());
     }
 }
