@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowDownCircle,
@@ -7,6 +8,7 @@ import {
   Globe,
   HardDrive,
   Home,
+  Info,
   LayoutGrid,
   Monitor,
   Moon,
@@ -16,6 +18,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import packageJson from "../../package.json";
 import type {
   AppSettings,
   SidebarLocations,
@@ -27,7 +30,9 @@ import {
   hasHiddenSidebarItems,
 } from "../utils/sidebarVisibility";
 
-type SettingsTab = "general" | "sidebar";
+type SettingsTab = "general" | "sidebar" | "about";
+
+const GITHUB_REPO_URL = "https://github.com/yetanotherchris/WinFinder";
 
 interface SidebarOption {
   key: keyof SidebarVisibilitySettings;
@@ -55,6 +60,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>("general");
+  const [appVersion, setAppVersion] = useState<string>(packageJson.version);
   const homeName = locations?.homeName || "Home";
   const [everythingStatus, setEverythingStatus] = useState<EverythingCliStatus>(
     isTauriRuntime() ? "checking" : "missing"
@@ -79,10 +85,24 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         }
       });
 
+    getVersion()
+      .then((version) => {
+        if (!cancelled && version) {
+          setAppVersion(version);
+        }
+      })
+      .catch(() => {});
+
     return () => {
       cancelled = true;
     };
   }, []);
+
+  const handleOpenGithubLink = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!isTauriRuntime()) return;
+    e.preventDefault();
+    void invoke("open_external_url", { url: GITHUB_REPO_URL }).catch(() => {});
+  };
 
   const everythingInstalled = everythingStatus === "installed";
   const everythingEnabled =
@@ -259,7 +279,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       >
         <div className="settings-dialog-header">
           <h2 id="settings-dialog-title" className="settings-dialog-title">
-            {activeTab === "general" ? "Settings" : "Sidebar"}
+            {activeTab === "general"
+              ? "Settings"
+              : activeTab === "sidebar"
+                ? "Sidebar"
+                : "About"}
           </h2>
           <button
             type="button"
@@ -296,6 +320,18 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           >
             <PanelLeft size={16} strokeWidth={1.8} />
             <span>Sidebar</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="settings-tab-about"
+            aria-selected={activeTab === "about"}
+            aria-controls="settings-panel-about"
+            className={`settings-tab-btn ${activeTab === "about" ? "is-active" : ""}`}
+            onClick={() => setActiveTab("about")}
+          >
+            <Info size={16} strokeWidth={1.8} />
+            <span>About</span>
           </button>
         </div>
 
@@ -528,6 +564,30 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
             <div className="settings-section-label">Locations</div>
             <div className="settings-group settings-sidebar-group">
               {locationOptions.map(renderChecklistRow)}
+            </div>
+          </div>
+        )}
+
+        {activeTab === "about" && (
+          <div
+            id="settings-panel-about"
+            role="tabpanel"
+            aria-labelledby="settings-tab-about"
+            className="settings-dialog-body settings-about-body"
+          >
+            <div className="settings-section-label">About</div>
+            <div className="settings-group settings-about-card">
+              <div className="settings-about-name">WinFinder</div>
+              <div className="settings-about-version">v{appVersion}</div>
+              <a
+                href={GITHUB_REPO_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="settings-about-link"
+                onClick={handleOpenGithubLink}
+              >
+                {GITHUB_REPO_URL}
+              </a>
             </div>
           </div>
         )}
