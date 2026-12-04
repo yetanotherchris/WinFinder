@@ -2706,12 +2706,19 @@ mod win_shell {
         }
     }
 
-    pub fn copy_files_to_clipboard(paths: &[String]) -> Result<(), String> {
+    pub fn set_clipboard_files(paths: &[String], is_cut: bool) -> Result<(), String> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
 
+        const DROPEFFECT_COPY: u32 = 1;
+        const DROPEFFECT_MOVE: u32 = 2;
+
         if paths.is_empty() {
-            return Err("No items to copy.".to_string());
+            return Err(if is_cut {
+                "No items to cut.".to_string()
+            } else {
+                "No items to copy.".to_string()
+            });
         }
 
         let mut wide: Vec<u16> = Vec::new();
@@ -2742,22 +2749,81 @@ mod win_shell {
             std::ptr::copy_nonoverlapping(wide.as_ptr(), dest, wide.len());
             let _ = GlobalUnlock(hglobal);
 
+            let format_name = HSTRING::from("Preferred DropEffect");
+            let drop_effect_fmt = RegisterClipboardFormatW(PCWSTR(format_name.as_ptr()));
+            let effect_hglobal = if drop_effect_fmt != 0 {
+                let eff_mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size_of::<u32>())
+                    .map_err(|e| {
+                        let _ = GlobalFree(Some(hglobal));
+                        format!("Failed to allocate clipboard drop effect memory: {}", e)
+                    })?;
+                let eff_ptr = GlobalLock(eff_mem);
+                if eff_ptr.is_null() {
+                    let _ = GlobalFree(Some(eff_mem));
+                    let _ = GlobalFree(Some(hglobal));
+                    return Err("Failed to lock clipboard drop effect memory".to_string());
+                }
+                *(eff_ptr as *mut u32) = if is_cut {
+                    DROPEFFECT_MOVE
+                } else {
+                    DROPEFFECT_COPY
+                };
+                let _ = GlobalUnlock(eff_mem);
+                Some(eff_mem)
+            } else {
+                None
+            };
+
             if OpenClipboard(None).is_err() {
                 let _ = GlobalFree(Some(hglobal));
+                if let Some(eff_mem) = effect_hglobal {
+                    let _ = GlobalFree(Some(eff_mem));
+                }
                 return Err("Failed to open clipboard".to_string());
             }
 
             let _ = EmptyClipboard();
             let set_res = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hglobal.0)));
+            let effect_res = if set_res.is_ok() {
+                if let Some(eff_mem) = effect_hglobal {
+                    let res = SetClipboardData(drop_effect_fmt, Some(HANDLE(eff_mem.0)));
+                    if res.is_err() {
+                        let _ = GlobalFree(Some(eff_mem));
+                    }
+                    res
+                } else {
+                    Ok(HANDLE::default())
+                }
+            } else {
+                if let Some(eff_mem) = effect_hglobal {
+                    let _ = GlobalFree(Some(eff_mem));
+                }
+                Ok(HANDLE::default())
+            };
             let _ = CloseClipboard();
 
             if set_res.is_err() {
                 let _ = GlobalFree(Some(hglobal));
-                return Err("Failed to copy files to clipboard".to_string());
+                return Err(if is_cut {
+                    "Failed to cut files to clipboard".to_string()
+                } else {
+                    "Failed to copy files to clipboard".to_string()
+                });
+            }
+            if is_cut && effect_res.is_err() {
+                return Err("Failed to set move effect on clipboard".to_string());
             }
         }
 
         Ok(())
+    }
+
+    pub fn copy_files_to_clipboard(paths: &[String]) -> Result<(), String> {
+        set_clipboard_files(paths, false)
+    }
+
+    pub fn cut_files_to_clipboard(paths: &[String]) -> Result<(), String> {
+        set_clipboard_files(paths, true)
     }
 
     pub fn show_windows_share_sheet(hwnd_raw: isize, path: &str) -> Result<(), String> {
@@ -4101,7 +4167,8 @@ async fn show_context_menu(
 }
 
 #[cfg(not(target_os = "windows"))]
-static FALLBACK_CLIPBOARD: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::OnceLock::new();
+static FALLBACK_CLIPBOARD: std::sync::OnceLock<Mutex<(Vec<String>, bool)>> =
+    std::sync::OnceLock::new();
 
 #[tauri::command]
 fn copy_file_to_clipboard(path: String) -> Result<(), String> {
@@ -4132,10 +4199,43 @@ fn copy_files_to_clipboard(paths: Vec<String>) -> Result<(), String> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let store = FALLBACK_CLIPBOARD.get_or_init(|| Mutex::new(Vec::new()));
+        let store = FALLBACK_CLIPBOARD.get_or_init(|| Mutex::new((Vec::new(), false)));
         let mut guard = store.lock().unwrap();
-        guard.clear();
-        guard.extend(valid);
+        guard.0 = valid;
+        guard.1 = false;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn cut_files_to_clipboard(paths: Vec<String>) -> Result<(), String> {
+    let valid: Vec<String> = paths
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|trimmed| {
+            !trimmed.is_empty()
+                && !trimmed.starts_with("virtual://")
+                && !trimmed.starts_with("app://")
+                && !trimmed.starts_with("trash://")
+                && Path::new(trimmed).file_name().is_some()
+        })
+        .collect();
+
+    if valid.is_empty() {
+        return Err("These items cannot be cut.".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        win_shell::cut_files_to_clipboard(&valid)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let store = FALLBACK_CLIPBOARD.get_or_init(|| Mutex::new((Vec::new(), false)));
+        let mut guard = store.lock().unwrap();
+        guard.0 = valid;
+        guard.1 = true;
         Ok(())
     }
 }
@@ -4308,9 +4408,9 @@ async fn paste_from_clipboard(destination_dir: String) -> Result<Vec<String>, St
 
         #[cfg(not(target_os = "windows"))]
         let (paths, is_cut) = {
-            let store = FALLBACK_CLIPBOARD.get_or_init(|| Mutex::new(Vec::new()));
+            let store = FALLBACK_CLIPBOARD.get_or_init(|| Mutex::new((Vec::new(), false)));
             let guard = store.lock().unwrap();
-            (guard.clone(), false)
+            (guard.0.clone(), guard.1)
         };
 
         if paths.is_empty() {
@@ -4328,9 +4428,17 @@ async fn paste_from_clipboard(destination_dir: String) -> Result<Vec<String>, St
             created.push(target.to_string_lossy().into_owned());
         }
 
-        #[cfg(target_os = "windows")]
         if is_cut && !created.is_empty() {
+            #[cfg(target_os = "windows")]
             win_shell::clear_clipboard();
+
+            #[cfg(not(target_os = "windows"))]
+            {
+                let store = FALLBACK_CLIPBOARD.get_or_init(|| Mutex::new((Vec::new(), false)));
+                let mut guard = store.lock().unwrap();
+                guard.0.clear();
+                guard.1 = false;
+            }
         }
 
         Ok(created)
@@ -5565,6 +5673,7 @@ pub fn run() {
             show_context_menu,
             copy_file_to_clipboard,
             copy_files_to_clipboard,
+            cut_files_to_clipboard,
             paste_from_clipboard,
             delete_item,
             delete_items,
@@ -6730,5 +6839,19 @@ mod tests {
         assert!(!local_target_is_missing(&existing_file));
         assert!(local_target_is_missing(&temp_dir.join("gone.exe")));
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn cut_files_to_clipboard_rejects_non_movable_paths() {
+        assert!(cut_files_to_clipboard(vec![]).is_err());
+        assert!(cut_files_to_clipboard(vec![
+            "".to_string(),
+            "   ".to_string(),
+            "virtual://computer".to_string(),
+            "app://notepad".to_string(),
+            "trash://item".to_string(),
+            r"C:\".to_string(),
+        ])
+        .is_err());
     }
 }
