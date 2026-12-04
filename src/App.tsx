@@ -3460,6 +3460,15 @@ export const App: React.FC = () => {
                 targetDir = sel.path;
               }
             }
+          } else if (
+            currentSels.length === 0 &&
+            viewModeRef.current === "columns" &&
+            columnPathsRef.current.length > 0
+          ) {
+            const activeColPath = columnPathsRef.current[columnPathsRef.current.length - 1];
+            if (activeColPath && !activeColPath.startsWith("virtual://")) {
+              targetDir = activeColPath;
+            }
           }
           void handlePaste(targetDir);
           return;

@@ -1824,8 +1824,18 @@ export const MainView: React.FC<MainViewProps> = ({
             </div>
 
             <div
-              className="list-body"
+              className={`list-body ${!isSearchView && !isTrashView && currentPath && !currentPath.startsWith("virtual://") && isDropTarget(currentPath) ? "is-drop-target" : ""}`}
               role="rowgroup"
+              data-drop-folder-path={
+                !isSearchView && !isTrashView && currentPath && !currentPath.startsWith("virtual://")
+                  ? currentPath
+                  : undefined
+              }
+              data-drop-folder-name={
+                !isSearchView && !isTrashView && currentPath && !currentPath.startsWith("virtual://")
+                  ? breadcrumbs[breadcrumbs.length - 1]?.name
+                  : undefined
+              }
               onClick={handleCanvasClick}
               onPointerDown={(e) =>
                 startMarqueeSelection(e, e.currentTarget, flatListEntryItems, undefined, {
@@ -1998,7 +2008,19 @@ export const MainView: React.FC<MainViewProps> = ({
                 style={{ width: `${colWidth}px`, minWidth: `${colWidth}px` }}
               >
                 <div
-                  className="miller-column-scroll"
+                  className={`miller-column-scroll ${col.path && !col.path.startsWith("virtual://") && isDropTarget(col.path) ? "is-drop-target" : ""}`}
+                  onClick={(e) => {
+                    const el = e.target as HTMLElement | null;
+                    if (e.target === e.currentTarget || el?.classList.contains("miller-empty")) {
+                      setColumnPreview(null);
+                      if (colIdx < allMillerColumns.length - 1) {
+                        const nextSubCols = subColumns.slice(0, colIdx);
+                        setSubColumns(nextSubCols);
+                        onColumnPathsChange(nextSubCols.map((c) => c.path));
+                      }
+                      onSelect(null);
+                    }
+                  }}
                   onPointerDown={(e) =>
                     startMarqueeSelection(e, e.currentTarget, col.entries, () => {
                       setColumnPreview(null);
