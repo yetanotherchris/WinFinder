@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -504,7 +504,17 @@ export const App: React.FC = () => {
   const renamingPathRef = useRef<string | null>(renamingPath);
   renamingPathRef.current = renamingPath;
   const [refreshSeq, setRefreshSeq] = useState<number>(0);
-  const mockClipboardRef = useRef<FileEntry[]>([]);
+  const [cutPaths, setCutPaths] = useState<string[]>([]);
+  const cutPathsRef = useRef<string[]>(cutPaths);
+  cutPathsRef.current = cutPaths;
+  const cutPathKeys = useMemo(
+    () => new Set(cutPaths.map((p) => normalizePathKey(p))),
+    [cutPaths]
+  );
+  const mockClipboardRef = useRef<{ entries: FileEntry[]; isCut: boolean }>({
+    entries: [],
+    isCut: false,
+  });
   const moveItemsHandlerRef = useRef<((entries: FileEntry[], destDir: string) => Promise<void>) | null>(
     null
   );
@@ -2477,15 +2487,37 @@ export const App: React.FC = () => {
     if (valid.length === 0) return;
 
     if (!isTauriRuntime()) {
-      mockClipboardRef.current = valid;
+      mockClipboardRef.current = { entries: valid, isCut: false };
+      setCutPaths([]);
       return;
     }
     try {
       await invoke("copy_files_to_clipboard", { paths: valid.map((e) => e.path) });
+      setCutPaths([]);
     } catch (err) {
       setRenameError(typeof err === "string" ? err : String(err));
     }
   }, []);
+
+  const handleCutFiles = useCallback(
+    async (entries: FileEntry[]) => {
+      const valid = entries.filter((entry) => isRenamableEntry(entry, isTrashView));
+      if (valid.length === 0) return;
+
+      if (!isTauriRuntime()) {
+        mockClipboardRef.current = { entries: valid, isCut: true };
+        setCutPaths(valid.map((e) => e.path));
+        return;
+      }
+      try {
+        await invoke("cut_files_to_clipboard", { paths: valid.map((e) => e.path) });
+        setCutPaths(valid.map((e) => e.path));
+      } catch (err) {
+        setRenameError(typeof err === "string" ? err : String(err));
+      }
+    },
+    [isTrashView]
+  );
 
   const handlePaste = useCallback(
     async (targetDirOverride?: string) => {
@@ -2493,29 +2525,44 @@ export const App: React.FC = () => {
       if (!destDir || destDir.startsWith("virtual://") || isSearchMode || isTrashView) return;
 
       if (!isTauriRuntime()) {
-        const clips = mockClipboardRef.current;
+        const { entries: clips, isCut } = mockClipboardRef.current;
         if (clips.length === 0 || !listing) return;
         const sep = destDir.includes("\\") ? "\\" : "/";
-        const copiedEntries: FileEntry[] = clips.map((clip) => {
-          const copyName = clip.isDir
-            ? `${clip.name} - Copy`
-            : clip.name.includes(".")
-              ? `${clip.name.slice(0, clip.name.lastIndexOf("."))} - Copy${clip.name.slice(clip.name.lastIndexOf("."))}`
-              : `${clip.name} - Copy`;
+        const pastedEntries: FileEntry[] = clips.map((clip) => {
+          const pastedName = isCut
+            ? clip.name
+            : clip.isDir
+              ? `${clip.name} - Copy`
+              : clip.name.includes(".")
+                ? `${clip.name.slice(0, clip.name.lastIndexOf("."))} - Copy${clip.name.slice(clip.name.lastIndexOf("."))}`
+                : `${clip.name} - Copy`;
           return {
             ...clip,
-            name: copyName,
-            path: `${destDir.replace(/[\\/]+$/, "")}${sep}${copyName}`,
+            name: pastedName,
+            path: `${destDir.replace(/[\\/]+$/, "")}${sep}${pastedName}`,
             modifiedMs: Date.now(),
           };
         });
+        const movedKeys = isCut
+          ? new Set(clips.map((c) => normalizePathKey(c.path)))
+          : new Set<string>();
+        if (isCut) {
+          mockClipboardRef.current = { entries: [], isCut: false };
+          setCutPaths([]);
+        }
         updateActiveTab((prev) => ({
           ...prev,
           listing: prev.listing
-            ? { ...prev.listing, entries: [...prev.listing.entries, ...copiedEntries] }
+            ? {
+                ...prev.listing,
+                entries: [
+                  ...prev.listing.entries.filter((e) => !movedKeys.has(normalizePathKey(e.path))),
+                  ...pastedEntries,
+                ],
+              }
             : prev.listing,
-          selectedEntries: copiedEntries,
-          selectionAnchorPath: copiedEntries[0]?.path ?? null,
+          selectedEntries: pastedEntries,
+          selectionAnchorPath: pastedEntries[0]?.path ?? null,
         }));
         return;
       }
@@ -2525,6 +2572,17 @@ export const App: React.FC = () => {
           destinationDir: destDir,
         });
         if (createdPaths.length === 0) return;
+        const prevCut = cutPathsRef.current;
+        if (prevCut.length > 0) {
+          for (const cutPath of prevCut) {
+            invalidateCachedDirectory(cutPath);
+            const parentDir = getParentDirPath(cutPath);
+            if (parentDir) {
+              invalidateCachedDirectory(parentDir);
+            }
+          }
+          setCutPaths([]);
+        }
         invalidateCachedDirectory(destDir);
         setRefreshSeq((s) => s + 1);
         if (listing && normalizePathKey(listing.currentPath) === normalizePathKey(destDir)) {
@@ -3353,6 +3411,16 @@ export const App: React.FC = () => {
         }
       }
 
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "x") {
+        const currentSels = selectedEntriesRef.current;
+        const cuttable = currentSels.filter((entry) => isRenamableEntry(entry, isTrashView));
+        if (cuttable.length > 0) {
+          e.preventDefault();
+          void handleCutFiles(cuttable);
+          return;
+        }
+      }
+
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "v") {
         if (!isSearchMode && !isTrashView && listingRef.current && !listingRef.current.currentPath.startsWith("virtual://")) {
           e.preventDefault();
@@ -3381,9 +3449,19 @@ export const App: React.FC = () => {
       }
 
       if (e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
-        if (!renamingPathRef.current && selectedEntriesRef.current.length > 0) {
-          setSelectedEntry(null);
-          return;
+        if (!renamingPathRef.current) {
+          let handled = false;
+          if (cutPathsRef.current.length > 0) {
+            setCutPaths([]);
+            handled = true;
+          }
+          if (selectedEntriesRef.current.length > 0) {
+            setSelectedEntry(null);
+            handled = true;
+          }
+          if (handled) {
+            return;
+          }
         }
       }
 
@@ -3402,6 +3480,7 @@ export const App: React.FC = () => {
     handleBack,
     handleCloseTab,
     handleCopyFiles,
+    handleCutFiles,
     handleCycleTab,
     handleDeleteEntries,
     handleForward,
@@ -3580,8 +3659,10 @@ export const App: React.FC = () => {
           onOpenItems={(entries) => void handleOpenItems(entries)}
           onContextMenu={(entry) => void handleContextMenu(entry)}
           onCopyFiles={(entries) => void handleCopyFiles(entries)}
+          onCutFiles={(entries) => void handleCutFiles(entries)}
           onCopyPaths={(entries) => void handleCopyPaths(entries)}
           onDeleteEntries={(entries) => void handleDeleteEntries(entries)}
+          cutPathKeys={cutPathKeys}
           onChangeSort={handleChangeSort}
           onExpandedPathsChange={handleExpandedPathsChange}
           onColumnPathsChange={handleColumnPathsChange}

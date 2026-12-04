@@ -3351,3 +3351,11 @@ body.is-marquee-selecting {
   background: #d70015;
   color: #ffffff;
 }
+
+/* Cut-to-clipboard dimmed visual state (Ctrl+X) */
+.icon-tile.is-cut,
+.list-row.is-cut,
+.miller-row.is-cut,
+.gallery-thumb.is-cut {
+  opacity: 0.5;
+}
