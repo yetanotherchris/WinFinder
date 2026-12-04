@@ -507,6 +507,7 @@ export const App: React.FC = () => {
   const [cutPaths, setCutPaths] = useState<string[]>([]);
   const cutPathsRef = useRef<string[]>(cutPaths);
   cutPathsRef.current = cutPaths;
+  const copiedPathsRef = useRef<string[]>([]);
   const cutPathKeys = useMemo(
     () => new Set(cutPaths.map((p) => normalizePathKey(p))),
     [cutPaths]
@@ -2488,11 +2489,13 @@ export const App: React.FC = () => {
 
     if (!isTauriRuntime()) {
       mockClipboardRef.current = { entries: valid, isCut: false };
+      copiedPathsRef.current = valid.map((e) => e.path);
       setCutPaths([]);
       return;
     }
     try {
       await invoke("copy_files_to_clipboard", { paths: valid.map((e) => e.path) });
+      copiedPathsRef.current = valid.map((e) => e.path);
       setCutPaths([]);
     } catch (err) {
       setRenameError(typeof err === "string" ? err : String(err));
@@ -2506,11 +2509,13 @@ export const App: React.FC = () => {
 
       if (!isTauriRuntime()) {
         mockClipboardRef.current = { entries: valid, isCut: true };
+        copiedPathsRef.current = [];
         setCutPaths(valid.map((e) => e.path));
         return;
       }
       try {
         await invoke("cut_files_to_clipboard", { paths: valid.map((e) => e.path) });
+        copiedPathsRef.current = [];
         setCutPaths(valid.map((e) => e.path));
       } catch (err) {
         setRenameError(typeof err === "string" ? err : String(err));
@@ -2550,6 +2555,8 @@ export const App: React.FC = () => {
           mockClipboardRef.current = { entries: [], isCut: false };
           setCutPaths([]);
         }
+        const pastedIntoListing =
+          normalizePathKey(listing.currentPath) === normalizePathKey(destDir);
         updateActiveTab((prev) => ({
           ...prev,
           listing: prev.listing
@@ -2557,12 +2564,14 @@ export const App: React.FC = () => {
                 ...prev.listing,
                 entries: [
                   ...prev.listing.entries.filter((e) => !movedKeys.has(normalizePathKey(e.path))),
-                  ...pastedEntries,
+                  ...(pastedIntoListing ? pastedEntries : []),
                 ],
               }
             : prev.listing,
-          selectedEntries: pastedEntries,
-          selectionAnchorPath: pastedEntries[0]?.path ?? null,
+          selectedEntries: pastedIntoListing ? pastedEntries : prev.selectedEntries,
+          selectionAnchorPath: pastedIntoListing
+            ? (pastedEntries[0]?.path ?? null)
+            : prev.selectionAnchorPath,
         }));
         return;
       }
@@ -2585,15 +2594,24 @@ export const App: React.FC = () => {
         }
         invalidateCachedDirectory(destDir);
         setRefreshSeq((s) => s + 1);
-        if (listing && normalizePathKey(listing.currentPath) === normalizePathKey(destDir)) {
-          const refreshed = await fetchDirectory(listing.currentPath, { forceRefresh: true });
-          if (refreshed) {
-            const createdKeys = new Set(createdPaths.map((p) => normalizePathKey(p)));
-            const matched = refreshed.entries.filter((e) =>
-              createdKeys.has(normalizePathKey(e.path))
-            );
-            if (matched.length > 0) {
-              setSelection(matched, matched[0].path);
+        if (listing && !listing.currentPath.startsWith("virtual://")) {
+          const listingKey = normalizePathKey(listing.currentPath);
+          const pastedIntoListing = listingKey === normalizePathKey(destDir);
+          const cutFromListing = prevCut.some((p) => {
+            const parent = getParentDirPath(p);
+            return parent !== null && normalizePathKey(parent) === listingKey;
+          });
+          if (pastedIntoListing || cutFromListing) {
+            invalidateCachedDirectory(listing.currentPath);
+            const refreshed = await fetchDirectory(listing.currentPath, { forceRefresh: true });
+            if (refreshed && pastedIntoListing) {
+              const createdKeys = new Set(createdPaths.map((p) => normalizePathKey(p)));
+              const matched = refreshed.entries.filter((e) =>
+                createdKeys.has(normalizePathKey(e.path))
+              );
+              if (matched.length > 0) {
+                setSelection(matched, matched[0].path);
+              }
             }
           }
         }
@@ -3424,7 +3442,26 @@ export const App: React.FC = () => {
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "v") {
         if (!isSearchMode && !isTrashView && listingRef.current && !listingRef.current.currentPath.startsWith("virtual://")) {
           e.preventDefault();
-          void handlePaste();
+          const currentSels = selectedEntriesRef.current;
+          let targetDir: string | undefined;
+          if (currentSels.length === 1) {
+            const sel = currentSels[0];
+            const isValidDir =
+              sel.isDir &&
+              !sel.isLocked &&
+              !sel.path.startsWith("virtual://") &&
+              !sel.path.startsWith("trash://");
+            if (isValidDir) {
+              const selKey = normalizePathKey(sel.path);
+              const isSelfInClipboard =
+                cutPathsRef.current.some((p) => normalizePathKey(p) === selKey) ||
+                copiedPathsRef.current.some((p) => normalizePathKey(p) === selKey);
+              if (!isSelfInClipboard) {
+                targetDir = sel.path;
+              }
+            }
+          }
+          void handlePaste(targetDir);
           return;
         }
       }

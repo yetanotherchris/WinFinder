@@ -35,4 +35,5 @@ Adds `Ctrl+X` (Cmd+X on macOS) cut-to-clipboard support for single and multi-sel
   - Added `.is-cut` dimmed opacity styling for `.icon-tile`, `.list-row`, `.miller-row`, and `.gallery-thumb`.
 
 ## Amendments
+- Updated `Ctrl+V` paste target resolution so that when a single unlocked folder is highlighted (and is not itself the item on the clipboard), pasting targets that highlighted folder instead of the parent listing directory, and refreshes the active listing when cut items were moved out of it.
 - Note: Running `cargo test` executes the unmanifested test binary which exits with `0xc0000139` (`STATUS_ENTRYPOINT_NOT_FOUND`) on Windows due to Tauri's `comctl32` v6 linkage; `cargo check` and `cargo test` compilation both succeeded cleanly with zero warnings/errors.
