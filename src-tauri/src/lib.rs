@@ -1595,8 +1595,8 @@ mod win_shell {
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READWRITE,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_ALL,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, STGM_READWRITE,
     };
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
@@ -1617,17 +1617,17 @@ mod win_shell {
         IPropertyStore, SHGetPropertyStoreForWindow,
     };
     use windows::Win32::UI::Shell::{
-        BHID_EnumItems, BHID_SFUIObject, DragQueryFileW, FOLDERID_AppsFolder,
+        BHID_EnumItems, BHID_SFUIObject, DragQueryFileW, FileOperation, FOLDERID_AppsFolder,
         FOLDERID_RecycleBinFolder, IContextMenu, IDataTransferManagerInterop, IEnumShellItems,
-        IShellItem, IShellItem2, IShellItemImageFactory, IShellLinkW, SHChangeNotify,
-        SHCreateItemFromParsingName, SHCreateItemFromRelativeName, SHEmptyRecycleBinW,
-        SHFileOperationW, SHGetKnownFolderItem, SHGetKnownFolderPath, ShellExecuteExW,
+        IFileOperation, IShellItem, IShellItem2, IShellItemImageFactory, IShellLinkW,
+        SHChangeNotify, SHCreateItemFromParsingName, SHCreateItemFromRelativeName,
+        SHEmptyRecycleBinW, SHGetKnownFolderItem, SHGetKnownFolderPath, ShellExecuteExW,
         ShellLink, CMF_CANRENAME, CMF_EXPLORE, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO,
-        CMINVOKECOMMANDINFOEX, DROPFILES, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
-        FOF_SILENT, FO_DELETE, GCS_VERBA, GCS_VERBW, HDROP, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI,
-        SEE_MASK_NOCLOSEPROCESS, SEE_MASK_UNICODE, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM,
-        SHCNF_IDLIST, SHCNF_PATHW, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
-        SHFILEOPSTRUCTW, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+        CMINVOKECOMMANDINFOEX, DROPFILES, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+        FOF_NOERRORUI, FOF_SILENT, GCS_VERBA, GCS_VERBW, HDROP, KF_FLAG_DEFAULT,
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_UNICODE, SHCNE_ASSOCCHANGED,
+        SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION,
+        SHERB_NOPROGRESSUI, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
         SIGDN_PARENTRELATIVEPARSING, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -3187,40 +3187,80 @@ mod win_shell {
         }
     }
 
-    pub fn move_items_to_recycle_bin(paths: &[String]) -> Result<(), String> {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
+    pub(super) fn normalize_win_shell_path(raw: &str) -> String {
+        let trimmed = raw.trim();
+        let without_verbatim = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{}", rest)
+        } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let backslashed = without_verbatim.replace('/', "\\");
+        let stripped = backslashed.trim_end_matches('\\');
+        if stripped.is_empty() {
+            backslashed
+        } else if stripped.len() == 2 && stripped.as_bytes()[1] == b':' {
+            format!("{}\\", stripped)
+        } else {
+            stripped.to_string()
+        }
+    }
 
+    pub fn move_items_to_recycle_bin(paths: &[String]) -> Result<(), String> {
         if paths.is_empty() {
             return Ok(());
         }
 
-        let mut wide: Vec<u16> = Vec::new();
-        for path in paths {
-            wide.extend(OsStr::new(path).encode_wide());
-            wide.push(0);
-        }
-        wide.push(0);
+        unsafe {
+            let co_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let should_uninit = co_hr.is_ok();
 
-        let mut op = SHFILEOPSTRUCTW {
-            hwnd: HWND(std::ptr::null_mut()),
-            wFunc: FO_DELETE,
-            pFrom: PCWSTR(wide.as_ptr()),
-            pTo: PCWSTR::null(),
-            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
-            fAnyOperationsAborted: false.into(),
-            hNameMappings: std::ptr::null_mut(),
-            lpszProgressTitle: PCWSTR::null(),
-        };
+            let result = (|| -> Result<(), String> {
+                let file_op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
+                    .map_err(|e| format!("Failed to initialize file operation: {}", e))?;
 
-        let code = unsafe { SHFileOperationW(&mut op) };
-        if code != 0 {
-            return Err(format!("Failed to move items to Recycle Bin (error {})", code));
+                let flags = FOF_ALLOWUNDO
+                    | FOFX_RECYCLEONDELETE
+                    | FOF_NOCONFIRMATION
+                    | FOF_NOERRORUI
+                    | FOF_SILENT;
+                file_op
+                    .SetOperationFlags(flags)
+                    .map_err(|e| format!("Failed to configure delete operation: {}", e))?;
+
+                for path in paths {
+                    let normalized = normalize_win_shell_path(path);
+                    let item: IShellItem =
+                        SHCreateItemFromParsingName(&HSTRING::from(&normalized), None).map_err(
+                            |e| format!("Failed to resolve item '{}': {}", normalized, e),
+                        )?;
+                    file_op
+                        .DeleteItem(&item, None)
+                        .map_err(|e| format!("Failed to queue '{}' for deletion: {}", normalized, e))?;
+                }
+
+                file_op
+                    .PerformOperations()
+                    .map_err(|e| format!("Failed to move items to Recycle Bin: {}", e))?;
+
+                let aborted = file_op.GetAnyOperationsAborted().unwrap_or(false.into());
+                if aborted.as_bool() {
+                    return Err(
+                        "Delete operation was cancelled or could not complete for all items."
+                            .to_string(),
+                    );
+                }
+
+                Ok(())
+            })();
+
+            if should_uninit {
+                CoUninitialize();
+            }
+
+            result
         }
-        if op.fAnyOperationsAborted.as_bool() {
-            return Err("Delete operation was cancelled.".to_string());
-        }
-        Ok(())
     }
 }
 
@@ -4495,6 +4535,31 @@ async fn paste_from_clipboard(destination_dir: String) -> Result<Vec<String>, St
     .map_err(|e| format!("Paste failed: {}", e))?
 }
 
+fn prune_redundant_delete_paths(paths: Vec<String>) -> Vec<String> {
+    let mut deduped: Vec<(String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for raw in paths {
+        let norm = normalize_for_subtree_check(&raw);
+        if norm.is_empty() || !seen.insert(norm.clone()) {
+            continue;
+        }
+        deduped.push((raw, norm));
+    }
+
+    let mut result: Vec<String> = Vec::with_capacity(deduped.len());
+    for (idx, (path, norm)) in deduped.iter().enumerate() {
+        let has_ancestor = deduped.iter().enumerate().any(|(other_idx, (other_path, other_norm))| {
+            other_idx != idx && other_norm != norm && is_path_within_root(path, other_path)
+        });
+        if !has_ancestor {
+            result.push(path.clone());
+        }
+    }
+
+    result
+}
+
 #[tauri::command]
 async fn delete_item(path: String) -> Result<(), String> {
     delete_items(vec![path]).await
@@ -4502,16 +4567,18 @@ async fn delete_item(path: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn delete_items(paths: Vec<String>) -> Result<(), String> {
-    let valid: Vec<String> = paths
-        .into_iter()
-        .map(|p| p.trim().to_string())
-        .filter(|trimmed| {
-            !trimmed.is_empty()
-                && !trimmed.starts_with("virtual://")
-                && !trimmed.starts_with("app://")
-                && !trimmed.starts_with("trash://")
-        })
-        .collect();
+    let valid: Vec<String> = prune_redundant_delete_paths(
+        paths
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|trimmed| {
+                !trimmed.is_empty()
+                    && !trimmed.starts_with("virtual://")
+                    && !trimmed.starts_with("app://")
+                    && !trimmed.starts_with("trash://")
+            })
+            .collect(),
+    );
 
     if valid.is_empty() {
         return Err("These items cannot be deleted.".to_string());
@@ -6919,5 +6986,44 @@ mod tests {
         assert!(validate_external_url("javascript:alert(1)").is_err());
         assert!(validate_external_url("https://example.com/has space").is_err());
         assert!(validate_external_url("https://example.com/\nnewline").is_err());
+    }
+
+    #[test]
+    fn prune_redundant_delete_paths_deduplicates_and_drops_descendants() {
+        let input = vec![
+            r"C:\Test\DirA\file1.txt".to_string(),
+            r"C:\Test\DirA".to_string(),
+            r"C:\Test\DirA\SubB\file2.txt".to_string(),
+            r"c:\test\dira\".to_string(),
+            r"C:\Test\DirA2\file3.txt".to_string(),
+            r"C:\Test\sibling.txt".to_string(),
+        ];
+        let pruned = prune_redundant_delete_paths(input);
+        assert_eq!(
+            pruned,
+            vec![
+                r"C:\Test\DirA".to_string(),
+                r"C:\Test\DirA2\file3.txt".to_string(),
+                r"C:\Test\sibling.txt".to_string(),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn normalize_win_shell_path_cleans_verbatim_and_slashes() {
+        assert_eq!(
+            win_shell::normalize_win_shell_path(r"\\?\C:\Users\chris\Docs\"),
+            r"C:\Users\chris\Docs"
+        );
+        assert_eq!(
+            win_shell::normalize_win_shell_path("C:/Users/chris/Docs/"),
+            r"C:\Users\chris\Docs"
+        );
+        assert_eq!(
+            win_shell::normalize_win_shell_path(r"\\?\UNC\server\share\dir\"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(win_shell::normalize_win_shell_path(r"C:\"), r"C:\");
     }
 }

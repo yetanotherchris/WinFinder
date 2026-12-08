@@ -14,6 +14,7 @@ import { GoToPathModal } from "./components/GoToPathModal";
 import {
   getCachedDirectory,
   invalidateCachedDirectory,
+  invalidateCachedDirectoryTree,
   listingsEqual,
   setCachedDirectory,
 } from "./utils/dirCache";
@@ -2452,19 +2453,37 @@ export const App: React.FC = () => {
           handleStartRename(entry);
           return;
         }
-        if (
-          res.invoked &&
-          currentPath &&
-          (currentPath === "virtual://trash" || !currentPath.startsWith("virtual://"))
-        ) {
-          invalidateCachedDirectory(currentPath);
-          void fetchDirectory(currentPath, { forceRefresh: true });
+        if (res.invoked) {
+          invalidateCachedDirectoryTree(entry.path);
+          const parentDir = getParentDirPath(entry.path);
+          if (parentDir) {
+            invalidateCachedDirectory(parentDir);
+          }
+          invalidateCachedDirectory("virtual://trash");
+          setRefreshSeq((s) => s + 1);
+          if (isSearchMode) {
+            void runSearch(searchQuery);
+          } else if (
+            currentPath &&
+            (currentPath === "virtual://trash" || !currentPath.startsWith("virtual://"))
+          ) {
+            invalidateCachedDirectory(currentPath);
+            void fetchDirectory(currentPath, { forceRefresh: true });
+          }
         }
       } catch {
         // Ignore if shell context menu cannot be shown for a virtual entry
       }
     },
-    [fetchDirectory, handleStartRename, listing, openFolderInNewTab]
+    [
+      fetchDirectory,
+      handleStartRename,
+      isSearchMode,
+      listing,
+      openFolderInNewTab,
+      runSearch,
+      searchQuery,
+    ]
   );
 
   const handleShareWithOs = useCallback(async (entry: FileEntry) => {
@@ -2645,29 +2664,71 @@ export const App: React.FC = () => {
         return;
       }
 
+      let deleteErr: unknown = null;
       try {
         await invoke("delete_items", { paths: deletable.map((e) => e.path) });
-        for (const entry of deletable) {
-          invalidateCachedDirectory(entry.path);
-          const parentDir = getParentDirPath(entry.path);
-          if (parentDir) {
-            invalidateCachedDirectory(parentDir);
+      } catch (err) {
+        deleteErr = err;
+      }
+
+      for (const entry of deletable) {
+        invalidateCachedDirectoryTree(entry.path);
+        const parentDir = getParentDirPath(entry.path);
+        if (parentDir) {
+          invalidateCachedDirectory(parentDir);
+        }
+      }
+      invalidateCachedDirectory("virtual://trash");
+
+      if (deleteErr === null) {
+        const deletedDirKeys = deletable
+          .filter((e) => e.isDir)
+          .map((e) => normalizePathKey(e.path));
+        if (deletedDirKeys.length > 0) {
+          const nextExpanded = expandedPathsRef.current.filter(
+            (p) => !deletedDirKeys.some((dk) => isSameOrSubpath(normalizePathKey(p), dk))
+          );
+          if (nextExpanded.length !== expandedPathsRef.current.length) {
+            expandedPathsRef.current = nextExpanded;
+            handleExpandedPathsChange(nextExpanded);
+          }
+
+          const firstDeletedColIdx = columnPathsRef.current.findIndex((p) =>
+            deletedDirKeys.some((dk) => isSameOrSubpath(normalizePathKey(p), dk))
+          );
+          if (firstDeletedColIdx !== -1) {
+            const nextColumns = columnPathsRef.current.slice(0, firstDeletedColIdx);
+            columnPathsRef.current = nextColumns;
+            handleColumnPathsChange(nextColumns);
           }
         }
-        invalidateCachedDirectory("virtual://trash");
         setSelectedEntry(null);
-        setRefreshSeq((s) => s + 1);
-        if (isSearchMode) {
-          await runSearch(searchQuery);
-        } else if (listing && !listing.currentPath.startsWith("virtual://")) {
-          invalidateCachedDirectory(listing.currentPath);
-          await fetchDirectory(listing.currentPath, { forceRefresh: true });
-        }
-      } catch (err) {
-        setRenameError(typeof err === "string" ? err : String(err));
+      }
+
+      setRefreshSeq((s) => s + 1);
+      if (isSearchMode) {
+        await runSearch(searchQuery);
+      } else if (listing && !listing.currentPath.startsWith("virtual://")) {
+        invalidateCachedDirectory(listing.currentPath);
+        await fetchDirectory(listing.currentPath, { forceRefresh: true });
+      }
+
+      if (deleteErr !== null) {
+        setRenameError(typeof deleteErr === "string" ? deleteErr : String(deleteErr));
       }
     },
-    [fetchDirectory, isSearchMode, isTrashView, listing, runSearch, searchQuery, setSelectedEntry, updateActiveTab]
+    [
+      fetchDirectory,
+      handleColumnPathsChange,
+      handleExpandedPathsChange,
+      isSearchMode,
+      isTrashView,
+      listing,
+      runSearch,
+      searchQuery,
+      setSelectedEntry,
+      updateActiveTab,
+    ]
   );
 
   const handleMoveItems = useCallback(
@@ -2709,7 +2770,7 @@ export const App: React.FC = () => {
           destinationDir,
         });
         for (const entry of movable) {
-          invalidateCachedDirectory(entry.path);
+          invalidateCachedDirectoryTree(entry.path);
           const parentDir = getParentDirPath(entry.path);
           if (parentDir) {
             invalidateCachedDirectory(parentDir);
