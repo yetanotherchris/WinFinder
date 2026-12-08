@@ -818,38 +818,63 @@ export const MainView: React.FC<MainViewProps> = ({
   const onColumnPathsChangeRef = useRef(onColumnPathsChange);
   onColumnPathsChangeRef.current = onColumnPathsChange;
   const restoreSeqRef = useRef(0);
+  const lastRestoreContextRef = useRef<{
+    tabId: string;
+    currentPath: string;
+    viewMode: ViewMode;
+    showHidden: boolean;
+  } | null>(null);
 
-  // Restore saved expanded folders (List View) or sub-columns (Miller Columns) when root location, view mode, or hidden visibility changes
+  // Restore saved expanded folders (List View) or sub-columns (Miller Columns) when root location, view mode, hidden visibility, or refreshSeq changes
   useEffect(() => {
     setColumnPreview(null);
     const seq = ++restoreSeqRef.current;
     let cancelled = false;
+
+    const prevCtx = lastRestoreContextRef.current;
+    const isInPlaceRefresh =
+      prevCtx !== null &&
+      prevCtx.tabId === tabId &&
+      prevCtx.currentPath === currentPath &&
+      prevCtx.viewMode === viewMode &&
+      prevCtx.showHidden === showHidden;
+    lastRestoreContextRef.current = { tabId, currentPath, viewMode, showHidden };
 
     // 1. Miller Columns restoration
     if (viewMode === "columns" && currentPath && columnPathsRef.current.length > 0 && isTauriRuntime()) {
       const savedCols = columnPathsRef.current;
       setExpandedFolders({});
 
-      // Synchronously hydrate any cached sub-columns on frame 0
-      const initialCols: MillerColumn[] = [];
-      for (let i = 0; i < savedCols.length; i++) {
-        const colPath = savedCols[i];
-        const cached = getCachedDirectory(colPath, showHidden);
-        if (!cached) break;
-        initialCols.push({
-          path: cached.currentPath,
-          entries: cached.entries,
-          selectedPath: savedCols[i + 1] ?? null,
-          loading: false,
-          error: null,
-        });
-      }
-      setSubColumns(initialCols);
-      if (initialCols.length > 0) {
-        requestAnimationFrame(() => {
-          if (columnsScrollRef.current) {
-            columnsScrollRef.current.scrollLeft = columnsScrollRef.current.scrollWidth;
-          }
+      let initialCols: MillerColumn[] | null = null;
+      if (!isInPlaceRefresh) {
+        // Synchronously hydrate any cached sub-columns on frame 0
+        initialCols = [];
+        for (let i = 0; i < savedCols.length; i++) {
+          const colPath = savedCols[i];
+          const cached = getCachedDirectory(colPath, showHidden);
+          if (!cached) break;
+          initialCols.push({
+            path: cached.currentPath,
+            entries: cached.entries,
+            selectedPath: savedCols[i + 1] ?? null,
+            loading: false,
+            error: null,
+          });
+        }
+        setSubColumns(initialCols);
+        if (initialCols.length > 0) {
+          requestAnimationFrame(() => {
+            if (columnsScrollRef.current) {
+              columnsScrollRef.current.scrollLeft = columnsScrollRef.current.scrollWidth;
+            }
+          });
+        }
+      } else {
+        // In-place refresh: prune removed sub-columns without collapsing intact ones on frame 0
+        const savedColKeys = new Set(savedCols.map((p) => normalizePathKey(p)));
+        setSubColumns((prev) => {
+          const kept = prev.filter((c) => savedColKeys.has(normalizePathKey(c.path)));
+          return kept.length === prev.length ? prev : kept;
         });
       }
 
@@ -890,27 +915,32 @@ export const MainView: React.FC<MainViewProps> = ({
           validCols[i].selectedPath = validCols[i + 1].path;
         }
 
-        let changed = validCols.length !== initialCols.length;
-        if (!changed) {
-          for (let i = 0; i < validCols.length; i++) {
-            if (
-              validCols[i].path !== initialCols[i].path ||
-              validCols[i].selectedPath !== initialCols[i].selectedPath ||
-              !entriesEqual(validCols[i].entries, initialCols[i].entries)
-            ) {
-              changed = true;
-              break;
+        if (isInPlaceRefresh) {
+          setSubColumns(validCols);
+        } else {
+          const baseCols = initialCols ?? [];
+          let changed = validCols.length !== baseCols.length;
+          if (!changed) {
+            for (let i = 0; i < validCols.length; i++) {
+              if (
+                validCols[i].path !== baseCols[i].path ||
+                validCols[i].selectedPath !== baseCols[i].selectedPath ||
+                !entriesEqual(validCols[i].entries, baseCols[i].entries)
+              ) {
+                changed = true;
+                break;
+              }
             }
           }
-        }
 
-        if (changed) {
-          setSubColumns(validCols);
-          requestAnimationFrame(() => {
-            if (columnsScrollRef.current) {
-              columnsScrollRef.current.scrollLeft = columnsScrollRef.current.scrollWidth;
-            }
-          });
+          if (changed) {
+            setSubColumns(validCols);
+            requestAnimationFrame(() => {
+              if (columnsScrollRef.current) {
+                columnsScrollRef.current.scrollLeft = columnsScrollRef.current.scrollWidth;
+              }
+            });
+          }
         }
         if (validPaths.length !== savedCols.length) {
           onColumnPathsChangeRef.current(validPaths);
@@ -931,21 +961,38 @@ export const MainView: React.FC<MainViewProps> = ({
       return;
     }
 
-    // Synchronously hydrate any cached expanded folders on frame 0
-    const initialExpanded: Record<string, ExpandedFolderState> = {};
-    for (const folderPath of savedPaths) {
-      const cached = getCachedDirectory(folderPath, showHidden);
-      if (cached) {
-        const key = normalizePathKey(folderPath);
-        initialExpanded[key] = {
-          path: cached.currentPath,
-          entries: cached.entries,
-          loading: false,
-          error: null,
-        };
+    let initialExpanded: Record<string, ExpandedFolderState> | null = null;
+    if (!isInPlaceRefresh) {
+      // Synchronously hydrate any cached expanded folders on frame 0
+      initialExpanded = {};
+      for (const folderPath of savedPaths) {
+        const cached = getCachedDirectory(folderPath, showHidden);
+        if (cached) {
+          const key = normalizePathKey(folderPath);
+          initialExpanded[key] = {
+            path: cached.currentPath,
+            entries: cached.entries,
+            loading: false,
+            error: null,
+          };
+        }
       }
+      setExpandedFolders(initialExpanded);
+    } else {
+      // In-place refresh: immediately prune deleted folders while keeping intact expanded folders open
+      const savedKeySet = new Set(savedPaths.map((p) => normalizePathKey(p)));
+      setExpandedFolders((prev) => {
+        const prevKeys = Object.keys(prev);
+        if (prevKeys.every((k) => savedKeySet.has(k))) return prev;
+        const next: Record<string, ExpandedFolderState> = {};
+        for (const k of prevKeys) {
+          if (savedKeySet.has(k)) {
+            next[k] = prev[k];
+          }
+        }
+        return next;
+      });
     }
-    setExpandedFolders(initialExpanded);
 
     // Silently revalidate all saved expanded folders in the background
     (async () => {
@@ -971,7 +1018,6 @@ export const MainView: React.FC<MainViewProps> = ({
 
       if (cancelled || seq !== restoreSeqRef.current) return;
 
-      let changed = Object.keys(initialExpanded).length !== results.filter((r) => r.ok).length;
       const restored: Record<string, ExpandedFolderState> = {};
       const validPaths: string[] = [];
       for (const r of results) {
@@ -984,14 +1030,26 @@ export const MainView: React.FC<MainViewProps> = ({
             error: null,
           };
           validPaths.push(r.folderPath);
-          const prev = initialExpanded[key];
-          if (!prev || !entriesEqual(prev.entries, r.entries)) {
-            changed = true;
-          }
         }
       }
-      if (changed) {
+
+      if (isInPlaceRefresh) {
         setExpandedFolders(restored);
+      } else {
+        const base = initialExpanded ?? {};
+        let changed = Object.keys(base).length !== validPaths.length;
+        if (!changed) {
+          for (const key of Object.keys(restored)) {
+            const prev = base[key];
+            if (!prev || !entriesEqual(prev.entries, restored[key].entries)) {
+              changed = true;
+              break;
+            }
+          }
+        }
+        if (changed) {
+          setExpandedFolders(restored);
+        }
       }
       if (validPaths.length !== savedPaths.length) {
         onExpandedPathsChangeRef.current(validPaths);

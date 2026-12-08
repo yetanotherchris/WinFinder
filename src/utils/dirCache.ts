@@ -32,6 +32,22 @@ export function invalidateCachedDirectory(path: string): void {
   directoryCache.delete(`${norm}::1`);
 }
 
+/**
+ * Invalidates a directory and every cached descendant directory underneath it.
+ */
+export function invalidateCachedDirectoryTree(path: string): void {
+  const norm = path.replace(/[\\/]+$/, "").toLowerCase();
+  if (!norm) return;
+  const slashNorm = norm.replace(/\\/g, "/");
+  for (const key of Array.from(directoryCache.keys())) {
+    const sepIdx = key.lastIndexOf("::");
+    const cachedPath = (sepIdx === -1 ? key : key.slice(0, sepIdx)).replace(/\\/g, "/");
+    if (cachedPath === slashNorm || cachedPath.startsWith(`${slashNorm}/`)) {
+      directoryCache.delete(key);
+    }
+  }
+}
+
 export function entriesEqual(a: FileEntry[], b: FileEntry[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
