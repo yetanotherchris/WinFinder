@@ -1595,8 +1595,9 @@ mod win_shell {
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_ALL,
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, STGM_READWRITE,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject, IPersistFile,
+        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        STGM_READWRITE,
     };
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
@@ -1605,7 +1606,10 @@ mod win_shell {
     use windows::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
     };
-    use windows::Win32::System::Ole::CF_HDROP;
+    use windows::Win32::System::Ole::{
+        OleInitialize, OleUninitialize, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
+        DROPEFFECT_MOVE,
+    };
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
         HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -1616,18 +1620,21 @@ mod win_shell {
     use windows::Win32::UI::Shell::PropertiesSystem::{
         IPropertyStore, SHGetPropertyStoreForWindow,
     };
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        BHID_EnumItems, BHID_SFUIObject, DragQueryFileW, FileOperation, FOLDERID_AppsFolder,
-        FOLDERID_RecycleBinFolder, IContextMenu, IDataTransferManagerInterop, IEnumShellItems,
-        IFileOperation, IShellItem, IShellItem2, IShellItemImageFactory, IShellLinkW,
-        SHChangeNotify, SHCreateItemFromParsingName, SHCreateItemFromRelativeName,
-        SHEmptyRecycleBinW, SHGetKnownFolderItem, SHGetKnownFolderPath, ShellExecuteExW,
-        ShellLink, CMF_CANRENAME, CMF_EXPLORE, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO,
-        CMINVOKECOMMANDINFOEX, DROPFILES, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-        FOF_NOERRORUI, FOF_SILENT, GCS_VERBA, GCS_VERBW, HDROP, KF_FLAG_DEFAULT,
-        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_UNICODE, SHCNE_ASSOCCHANGED,
-        SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION,
-        SHERB_NOPROGRESSUI, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+        BHID_DataObject, BHID_EnumItems, BHID_SFUIObject, DragQueryFileW, FileOperation,
+        FOLDERID_AppsFolder, FOLDERID_RecycleBinFolder, IContextMenu, IDataTransferManagerInterop,
+        IEnumShellItems, IFileOperation, ILCreateFromPathW, ILFree, IShellItem, IShellItem2,
+        IShellItemArray, IShellItemImageFactory, IShellLinkW, SHChangeNotify,
+        SHCreateItemFromParsingName, SHCreateItemFromRelativeName,
+        SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHEmptyRecycleBinW, SHGetKnownFolderItem,
+        SHGetKnownFolderPath, ShellExecuteExW, ShellLink, CMF_CANRENAME, CMF_EXPLORE, CMF_NORMAL,
+        CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, DROPFILES,
+        FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        GCS_VERBA, GCS_VERBW, HDROP, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI,
+        SEE_MASK_NOCLOSEPROCESS, SEE_MASK_UNICODE, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM,
+        SHCNF_IDLIST, SHCNF_PATHW, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
+        SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
         SIGDN_PARENTRELATIVEPARSING, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -3262,6 +3269,107 @@ mod win_shell {
             result
         }
     }
+
+    /// Starts a native Windows OLE drag-and-drop session for one or more real filesystem paths.
+    /// Must be called on the main STA UI thread.
+    pub(super) fn start_ole_file_drag(
+        hwnd_raw: isize,
+        paths: &[String],
+    ) -> Result<super::ExternalDragResult, String> {
+        let mut seen = HashSet::new();
+        let mut normalized_paths = Vec::new();
+        for raw in paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("virtual://")
+                || trimmed.starts_with("app://")
+                || trimmed.starts_with("trash://")
+            {
+                continue;
+            }
+            let normalized = trimmed.replace('/', "\\");
+            if !Path::new(&normalized).exists() {
+                continue;
+            }
+            let key = normalized.to_lowercase();
+            if seen.insert(key) {
+                normalized_paths.push(normalized);
+            }
+        }
+
+        if normalized_paths.is_empty() {
+            return Ok(super::ExternalDragResult {
+                effect: "none".to_string(),
+            });
+        }
+
+        unsafe {
+            let ole_hr = OleInitialize(None);
+            let should_uninit = ole_hr.is_ok();
+
+            let result = (|| -> Result<super::ExternalDragResult, String> {
+                let mut pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(normalized_paths.len());
+                for p in &normalized_paths {
+                    let wide = HSTRING::from(p);
+                    let pidl = ILCreateFromPathW(&wide);
+                    if !pidl.is_null() {
+                        pidls.push(pidl as *const ITEMIDLIST);
+                    }
+                }
+
+                if pidls.is_empty() {
+                    return Ok(super::ExternalDragResult {
+                        effect: "none".to_string(),
+                    });
+                }
+
+                let item_array_res: windows::core::Result<IShellItemArray> =
+                    SHCreateShellItemArrayFromIDLists(&pidls);
+
+                for pidl in pidls {
+                    ILFree(Some(pidl));
+                }
+
+                let item_array = item_array_res
+                    .map_err(|e| format!("Failed to create shell item array for drag: {}", e))?;
+
+                let data_object: IDataObject = item_array
+                    .BindToHandler(None, &BHID_DataObject)
+                    .map_err(|e| format!("Failed to create OLE data object for drag: {}", e))?;
+
+                let allowed_effects =
+                    DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
+
+                let final_effect = SHDoDragDrop(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    &data_object,
+                    None,
+                    allowed_effects,
+                )
+                .map_err(|e| format!("Windows OLE drag-and-drop failed: {}", e))?;
+
+                let effect_str = if (final_effect.0 & DROPEFFECT_MOVE.0) != 0 {
+                    "move"
+                } else if (final_effect.0 & DROPEFFECT_COPY.0) != 0 {
+                    "copy"
+                } else if (final_effect.0 & DROPEFFECT_LINK.0) != 0 {
+                    "link"
+                } else {
+                    "none"
+                };
+
+                Ok(super::ExternalDragResult {
+                    effect: effect_str.to_string(),
+                })
+            })();
+
+            if should_uninit {
+                OleUninitialize();
+            }
+
+            result
+        }
+    }
 }
 
 fn load_applications_entries() -> Result<Vec<FileEntry>, String> {
@@ -4194,6 +4302,54 @@ fn open_external_url(url: String) -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("Failed to open URL: {}", e))?;
         Ok(())
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExternalDragResult {
+    effect: String,
+}
+
+#[tauri::command]
+async fn start_external_drag(
+    window: tauri::Window,
+    paths: Vec<String>,
+) -> Result<ExternalDragResult, String> {
+    if paths.is_empty() {
+        return Ok(ExternalDragResult {
+            effect: "none".to_string(),
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd_raw = window
+            .hwnd()
+            .map_err(|e| format!("Failed to get window handle: {}", e))?
+            .0 as isize;
+        let (tx, rx) = std::sync::mpsc::channel();
+        window
+            .run_on_main_thread(move || {
+                let res = win_shell::start_ole_file_drag(hwnd_raw, &paths);
+                let _ = tx.send(res);
+            })
+            .map_err(|e| format!("Failed to dispatch OLE drag: {}", e))?;
+
+        tauri::async_runtime::spawn_blocking(move || {
+            rx.recv()
+                .map_err(|_| "OLE drag task cancelled".to_string())?
+        })
+        .await
+        .map_err(|e| format!("OLE drag failed: {}", e))?
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, paths);
+        Ok(ExternalDragResult {
+            effect: "none".to_string(),
+        })
     }
 }
 
@@ -5787,6 +5943,7 @@ pub fn run() {
             open_item,
             open_external_url,
             show_context_menu,
+            start_external_drag,
             copy_file_to_clipboard,
             copy_files_to_clipboard,
             cut_files_to_clipboard,

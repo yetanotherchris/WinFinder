@@ -137,6 +137,12 @@ export interface ContextMenuResult {
   renameRequested: boolean;
 }
 
+export type ExternalDragEffect = "copy" | "move" | "link" | "cancel" | "none";
+
+export interface ExternalDragResult {
+  effect: ExternalDragEffect;
+}
+
 export interface TextFilePreview {
   content: string;
   truncated: boolean;

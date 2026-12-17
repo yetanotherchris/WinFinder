@@ -40,6 +40,7 @@ import type {
   ContextMenuResult,
   CustomFavoritePanelId,
   DirectoryListing,
+  ExternalDragResult,
   FavoriteFolder,
   FileEntry,
   PanelId,
@@ -520,6 +521,7 @@ export const App: React.FC = () => {
   const moveItemsHandlerRef = useRef<((entries: FileEntry[], destDir: string) => Promise<void>) | null>(
     null
   );
+  const externalDragHandlerRef = useRef<((entries: FileEntry[]) => Promise<void>) | null>(null);
   const unlockingDriveRef = useRef<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchRequestIdByTabRef = useRef<Map<string, number>>(new Map());
@@ -734,6 +736,13 @@ export const App: React.FC = () => {
       const startY = downEvent.clientY;
       const pointerId = downEvent.pointerId;
       let dragging = false;
+      let externalDragStarted = false;
+      const draggableExternalEntries = effectiveEntries.filter(
+        (item) =>
+          !item.path.startsWith("virtual://") &&
+          !item.path.startsWith("app://") &&
+          !item.path.startsWith("trash://")
+      );
 
       const evaluatePoint = (
         clientX: number,
@@ -855,9 +864,31 @@ export const App: React.FC = () => {
         window.removeEventListener("pointercancel", onCancel);
         window.removeEventListener("blur", onCancel);
         window.removeEventListener("keydown", onKeyDown, true);
+        document.documentElement.removeEventListener("pointerleave", onPointerLeave);
         setBodyDragClasses(null, false);
         setInAppDrag(null);
         dragCleanupRef.current = null;
+      };
+
+      const triggerExternalDrag = () => {
+        if (
+          externalDragStarted ||
+          !isTauriRuntime() ||
+          draggableExternalEntries.length === 0
+        ) {
+          return;
+        }
+        externalDragStarted = true;
+        cleanup();
+        const suppressClick = (clickEvent: MouseEvent) => {
+          clickEvent.preventDefault();
+          clickEvent.stopPropagation();
+        };
+        window.addEventListener("click", suppressClick, { capture: true, once: true });
+        window.setTimeout(() => {
+          window.removeEventListener("click", suppressClick, true);
+        }, 500);
+        void externalDragHandlerRef.current?.(draggableExternalEntries);
       };
 
       const onPointerMove = (moveEvent: PointerEvent) => {
@@ -867,6 +898,20 @@ export const App: React.FC = () => {
           const dy = moveEvent.clientY - startY;
           if (Math.hypot(dx, dy) < FOLDER_DRAG_THRESHOLD_PX) return;
           dragging = true;
+        }
+        const outsideViewport =
+          moveEvent.clientX < 0 ||
+          moveEvent.clientY < 0 ||
+          moveEvent.clientX >= window.innerWidth ||
+          moveEvent.clientY >= window.innerHeight;
+        if (
+          outsideViewport &&
+          (moveEvent.buttons & 1) !== 0 &&
+          draggableExternalEntries.length > 0 &&
+          isTauriRuntime()
+        ) {
+          triggerExternalDrag();
+          return;
         }
         const evalRes = evaluatePoint(moveEvent.clientX, moveEvent.clientY);
         setBodyDragClasses(evalRes.dropState, evalRes.dropTargetFolderPath !== null);
@@ -879,6 +924,17 @@ export const App: React.FC = () => {
           dropTargetFolderPath: evalRes.dropTargetFolderPath,
           dropTargetFolderName: evalRes.dropTargetFolderName,
         });
+      };
+
+      const onPointerLeave = (leaveEvent: PointerEvent) => {
+        if (leaveEvent.pointerId !== pointerId) return;
+        if ((leaveEvent.buttons & 1) === 0) return;
+        if (!dragging) {
+          const dx = leaveEvent.clientX - startX;
+          const dy = leaveEvent.clientY - startY;
+          if (Math.hypot(dx, dy) < FOLDER_DRAG_THRESHOLD_PX) return;
+        }
+        triggerExternalDrag();
       };
 
       const onPointerUp = (upEvent: PointerEvent) => {
@@ -926,6 +982,7 @@ export const App: React.FC = () => {
       window.addEventListener("pointercancel", onCancel);
       window.addEventListener("blur", onCancel);
       window.addEventListener("keydown", onKeyDown, true);
+      document.documentElement.addEventListener("pointerleave", onPointerLeave);
       dragCleanupRef.current = cleanup;
     },
     [handleAddFavorites]
@@ -2792,6 +2849,46 @@ export const App: React.FC = () => {
     [fetchDirectory, isSearchMode, isTrashView, listing, runSearch, searchQuery, setSelectedEntry, updateActiveTab]
   );
   moveItemsHandlerRef.current = handleMoveItems;
+
+  const handleExternalDrag = useCallback(
+    async (entries: FileEntry[]) => {
+      if (!isTauriRuntime() || entries.length === 0) return;
+      const realEntries = entries.filter(
+        (entry) =>
+          !entry.path.startsWith("virtual://") &&
+          !entry.path.startsWith("app://") &&
+          !entry.path.startsWith("trash://")
+      );
+      if (realEntries.length === 0) return;
+
+      try {
+        const result = await invoke<ExternalDragResult>("start_external_drag", {
+          paths: realEntries.map((entry) => entry.path),
+        });
+        if (result.effect === "move") {
+          for (const entry of realEntries) {
+            invalidateCachedDirectoryTree(entry.path);
+            const parentDir = getParentDirPath(entry.path);
+            if (parentDir) {
+              invalidateCachedDirectory(parentDir);
+            }
+          }
+          setSelectedEntry(null);
+          setRefreshSeq((s) => s + 1);
+          if (isSearchMode) {
+            await runSearch(searchQuery);
+          } else if (listing && !listing.currentPath.startsWith("virtual://")) {
+            invalidateCachedDirectory(listing.currentPath);
+            await fetchDirectory(listing.currentPath, { forceRefresh: true });
+          }
+        }
+      } catch (err) {
+        setRenameError(typeof err === "string" ? err : String(err));
+      }
+    },
+    [fetchDirectory, isSearchMode, listing, runSearch, searchQuery, setSelectedEntry]
+  );
+  externalDragHandlerRef.current = handleExternalDrag;
 
   const handleCopyPaths = useCallback(async (entries: FileEntry[]) => {
     if (entries.length === 0) return;
