@@ -140,6 +140,7 @@ function getRootPathForPanel(
 
 const LOCAL_FAVORITES_STORAGE_KEY = "winfinder.customFavorites";
 const LOCAL_SETTINGS_STORAGE_KEY = "winfinder.settings";
+const LOCAL_SHOW_HIDDEN_PATHS_STORAGE_KEY = "winfinder.showHiddenPaths";
 
 function loadBrowserSettings(): AppSettings {
   try {
@@ -176,6 +177,23 @@ function loadBrowserCustomFavorites(): FavoriteFolder[] {
         typeof item.name === "string" &&
         typeof item.path === "string" &&
         item.path.trim().length > 0
+    );
+  } catch {
+    return [];
+  }
+}
+
+function loadBrowserShowHiddenPaths(): string[] {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_SHOW_HIDDEN_PATHS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is string =>
+        typeof item === "string" &&
+        item.trim().length > 0 &&
+        !item.trim().startsWith("virtual://")
     );
   } catch {
     return [];
@@ -491,7 +509,11 @@ export const App: React.FC = () => {
   );
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(204);
-  const [showHidden, setShowHidden] = useState<boolean>(false);
+  const [showHiddenPaths, setShowHiddenPaths] = useState<string[]>([]);
+  const showHiddenPathKeys = useMemo(
+    () => new Set(showHiddenPaths.map((p) => normalizePathKey(p))),
+    [showHiddenPaths]
+  );
   const [customFavorites, setCustomFavorites] = useState<FavoriteFolder[]>([]);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
@@ -558,8 +580,22 @@ export const App: React.FC = () => {
   listingRef.current = listing;
   const customFavoritesRef = useRef<FavoriteFolder[]>(customFavorites);
   customFavoritesRef.current = customFavorites;
-  const showHiddenRef = useRef(showHidden);
-  showHiddenRef.current = showHidden;
+  const showHiddenPathsRef = useRef<string[]>(showHiddenPaths);
+  showHiddenPathsRef.current = showHiddenPaths;
+  const showHiddenPathKeysRef = useRef<Set<string>>(showHiddenPathKeys);
+  showHiddenPathKeysRef.current = showHiddenPathKeys;
+  const isHiddenShownForPath = useCallback((path: string | null | undefined): boolean => {
+    if (!path) return false;
+    const trimmed = path.trim();
+    if (!trimmed || trimmed.startsWith("virtual://")) return false;
+    return showHiddenPathKeysRef.current.has(normalizePathKey(trimmed));
+  }, []);
+  const activeFolderPath = listing?.currentPath ?? pendingPath;
+  const showHidden = Boolean(
+    activeFolderPath &&
+      !activeFolderPath.startsWith("virtual://") &&
+      showHiddenPathKeys.has(normalizePathKey(activeFolderPath))
+  );
   const activePanelRef = useRef<PanelId>(activePanel);
   activePanelRef.current = activePanel;
   const lastTrackedPanelRef = useRef<TrackedPanelId>("home");
@@ -598,6 +634,21 @@ export const App: React.FC = () => {
     } else {
       try {
         window.localStorage.setItem(LOCAL_FAVORITES_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors in browser preview
+      }
+    }
+  }, []);
+
+  const persistShowHiddenPaths = useCallback((next: string[]) => {
+    if (isTauriRuntime()) {
+      void invoke("save_show_hidden_paths", { paths: next });
+    } else {
+      try {
+        window.localStorage.setItem(
+          LOCAL_SHOW_HIDDEN_PATHS_STORAGE_KEY,
+          JSON.stringify(next)
+        );
       } catch {
         // Ignore storage errors in browser preview
       }
@@ -1099,7 +1150,9 @@ export const App: React.FC = () => {
       const tabId = options?.tabId ?? activeTabIdRef.current;
       const reqId = (requestIdByTabRef.current.get(tabId) ?? 0) + 1;
       requestIdByTabRef.current.set(tabId, reqId);
-      const includeHidden = options?.overrideShowHidden ?? showHiddenRef.current;
+      const effectivePath = targetPath ?? locationsRef.current?.homePath ?? null;
+      const includeHidden =
+        options?.overrideShowHidden ?? isHiddenShownForPath(effectivePath);
       const forceRefresh = options?.forceRefresh ?? false;
 
       const existingTimer = loadingTimerByTabRef.current.get(tabId);
@@ -1194,7 +1247,6 @@ export const App: React.FC = () => {
                 }
                 void fetchDirectory(recovered, {
                   tabId,
-                  overrideShowHidden: includeHidden,
                   forceRefresh: true,
                 });
               }
@@ -1300,7 +1352,13 @@ export const App: React.FC = () => {
         return null;
       }
     },
-    [handleUnlockBitlockerDrive, resolvePanelTarget, updateTab, updateTrackedPanelState]
+    [
+      handleUnlockBitlockerDrive,
+      isHiddenShownForPath,
+      resolvePanelTarget,
+      updateTab,
+      updateTrackedPanelState,
+    ]
   );
 
   // Initial load: resolve sidebar locations, restore persisted state & open last panel/folder
@@ -1382,6 +1440,23 @@ export const App: React.FC = () => {
       }
       customFavoritesRef.current = initialFavorites;
       setCustomFavorites(initialFavorites);
+
+      const rawShowHiddenPaths = isTauriRuntime()
+        ? (persisted?.showHiddenPaths ?? [])
+        : loadBrowserShowHiddenPaths();
+      const seenHiddenKeys = new Set<string>();
+      const initialShowHiddenPaths: string[] = [];
+      for (const rawPath of rawShowHiddenPaths) {
+        const trimmed = typeof rawPath === "string" ? rawPath.trim() : "";
+        if (!trimmed || trimmed.startsWith("virtual://")) continue;
+        const key = normalizePathKey(trimmed);
+        if (seenHiddenKeys.has(key)) continue;
+        seenHiddenKeys.add(key);
+        initialShowHiddenPaths.push(trimmed);
+      }
+      showHiddenPathsRef.current = initialShowHiddenPaths;
+      showHiddenPathKeysRef.current = seenHiddenKeys;
+      setShowHiddenPaths(initialShowHiddenPaths);
 
       if (cliInitialPath) {
         const matchedPanel = matchPanelForPath(
@@ -1637,7 +1712,7 @@ export const App: React.FC = () => {
         tabListing && tabListing.currentPath && !tabListing.currentPath.startsWith("virtual://")
           ? tabListing.currentPath
           : (locationsRef.current?.homePath ?? null);
-      const includeHidden = overrideShowHidden ?? showHiddenRef.current;
+      const includeHidden = overrideShowHidden ?? isHiddenShownForPath(scopePath);
 
       updateTab(tabId, {
         searchError: null,
@@ -1934,7 +2009,7 @@ export const App: React.FC = () => {
           targetPath = rootPath;
         } else if (
           validSavedPath &&
-          getCachedDirectory(validSavedPath, showHiddenRef.current)
+          getCachedDirectory(validSavedPath, isHiddenShownForPath(validSavedPath))
         ) {
           // Fast path: already cached in memory; background revalidation handles external deletion
           targetPath = validSavedPath;
@@ -3033,15 +3108,38 @@ export const App: React.FC = () => {
   );
 
   const handleToggleShowHidden = useCallback(() => {
-    const next = !showHiddenRef.current;
-    setShowHidden(next);
-    if (listing) {
-      void fetchDirectory(listing.currentPath, { overrideShowHidden: next });
+    if (!listing || listing.currentPath.startsWith("virtual://")) return;
+    const folderPath = listing.currentPath;
+    const key = normalizePathKey(folderPath);
+    const next = !showHiddenPathKeysRef.current.has(key);
+    const filtered = showHiddenPathsRef.current.filter(
+      (p) => normalizePathKey(p) !== key
+    );
+    const nextPaths = next ? [...filtered, folderPath] : filtered;
+    const nextKeys = new Set(nextPaths.map((p) => normalizePathKey(p)));
+    showHiddenPathsRef.current = nextPaths;
+    showHiddenPathKeysRef.current = nextKeys;
+    setShowHiddenPaths(nextPaths);
+    persistShowHiddenPaths(nextPaths);
+
+    void fetchDirectory(folderPath, { overrideShowHidden: next });
+    for (const tab of tabsRef.current) {
+      if (tab.id === activeTabIdRef.current) continue;
+      if (
+        tab.listing &&
+        !tab.listing.currentPath.startsWith("virtual://") &&
+        normalizePathKey(tab.listing.currentPath) === key
+      ) {
+        void fetchDirectory(tab.listing.currentPath, {
+          tabId: tab.id,
+          overrideShowHidden: next,
+        });
+      }
     }
     if (isSearchMode) {
       void runSearch(searchQuery, next);
     }
-  }, [fetchDirectory, isSearchMode, listing, runSearch, searchQuery]);
+  }, [fetchDirectory, isSearchMode, listing, persistShowHiddenPaths, runSearch, searchQuery]);
 
   const handleOpenInTerminal = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -3283,7 +3381,7 @@ export const App: React.FC = () => {
         normalizePathKey(current.currentPath) === normalizePathKey(changedPath)
       ) {
         const tabId = activeTabIdRef.current;
-        const includeHidden = showHiddenRef.current;
+        const includeHidden = isHiddenShownForPath(current.currentPath);
         void invoke<DirectoryListing>("list_directory", {
           path: current.currentPath,
           showHidden: includeHidden,
@@ -3351,7 +3449,7 @@ export const App: React.FC = () => {
       );
       if (!hasAppsTab) return;
 
-      const includeHidden = showHiddenRef.current;
+      const includeHidden = false;
       void invoke<DirectoryListing>("list_directory", {
         path: "virtual://applications",
         showHidden: includeHidden,
@@ -3440,7 +3538,7 @@ export const App: React.FC = () => {
       void invoke("watch_directory", { path: activePath });
       invalidateCachedDirectory(activePath);
       const tabId = activeTabIdRef.current;
-      const includeHidden = showHiddenRef.current;
+      const includeHidden = isHiddenShownForPath(activePath);
       void invoke<DirectoryListing>("list_directory", {
         path: activePath,
         showHidden: includeHidden,

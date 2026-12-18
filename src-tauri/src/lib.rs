@@ -13,6 +13,7 @@ use tauri::{Emitter, Manager};
 
 const TRACKED_PANELS: &[&str] = &["recents", "desktop", "documents", "downloads", "home"];
 const MAX_FAVORITES: usize = 10;
+const MAX_SHOW_HIDDEN_PATHS: usize = 500;
 
 fn is_custom_favorite_panel(panel_id: &str) -> bool {
     panel_id
@@ -639,6 +640,7 @@ pub struct PersistedAppState {
     pub active_panel: String,
     pub panels: BTreeMap<String, PanelState>,
     pub custom_favorites: Vec<FavoriteFolder>,
+    pub show_hidden_paths: Vec<String>,
     pub settings: AppSettings,
 }
 
@@ -649,6 +651,7 @@ impl Default for PersistedAppState {
             active_panel: "home".to_string(),
             panels: BTreeMap::new(),
             custom_favorites: Vec::new(),
+            show_hidden_paths: Vec::new(),
             settings: AppSettings::default(),
         }
     }
@@ -742,6 +745,27 @@ impl PersistedAppState {
             sanitized_panels.insert(canonical_key, panel);
         }
         self.panels = sanitized_panels;
+
+        // 4. Clean & deduplicate show_hidden_paths (retaining most recent up to MAX_SHOW_HIDDEN_PATHS)
+        let mut seen_hidden = std::collections::HashSet::new();
+        let mut cleaned_hidden_rev = Vec::new();
+        for raw_path in std::mem::take(&mut self.show_hidden_paths).into_iter().rev() {
+            let trimmed = raw_path.trim().to_string();
+            if trimmed.is_empty() || trimmed.starts_with("virtual://") {
+                continue;
+            }
+            let key = normalize_path_key(&trimmed);
+            if !seen_hidden.insert(key) {
+                continue;
+            }
+            cleaned_hidden_rev.push(trimmed);
+            if cleaned_hidden_rev.len() >= MAX_SHOW_HIDDEN_PATHS {
+                break;
+            }
+        }
+        cleaned_hidden_rev.reverse();
+        self.show_hidden_paths = cleaned_hidden_rev;
+
         self.settings.theme = sanitize_theme(&self.settings.theme);
         if !self.settings.keep_running_in_background {
             self.settings.launch_on_startup = false;
@@ -931,6 +955,14 @@ impl AppStateStore {
     fn update_custom_favorites(&self, favorites: Vec<FavoriteFolder>) {
         let mut guard = self.state.lock().unwrap();
         guard.custom_favorites = favorites;
+        guard.sanitize();
+        drop(guard);
+        self.save_now();
+    }
+
+    fn update_show_hidden_paths(&self, paths: Vec<String>) {
+        let mut guard = self.state.lock().unwrap();
+        guard.show_hidden_paths = paths;
         guard.sanitize();
         drop(guard);
         self.save_now();
@@ -5498,6 +5530,14 @@ fn save_custom_favorites(
 }
 
 #[tauri::command]
+fn save_show_hidden_paths(
+    paths: Vec<String>,
+    store: tauri::State<'_, Arc<AppStateStore>>,
+) {
+    store.update_show_hidden_paths(paths);
+}
+
+#[tauri::command]
 fn save_settings(
     app: tauri::AppHandle,
     settings: AppSettings,
@@ -5964,6 +6004,7 @@ pub fn run() {
             resolve_panel_path,
             resolve_go_to_path,
             save_custom_favorites,
+            save_show_hidden_paths,
             save_settings,
             check_everything_cli_installed,
             check_directory_exists,
@@ -6483,6 +6524,7 @@ mod tests {
                 name: "Projects".to_string(),
                 path: fav_root.to_string(),
             }],
+            show_hidden_paths: vec![],
             settings: AppSettings::default(),
         };
 
@@ -6604,6 +6646,74 @@ mod tests {
 
         let reloaded = AppStateStore::from_home(Some(fake_home.clone()));
         assert!(reloaded.snapshot().settings.use_windows_window_controls);
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn show_hidden_paths_sanitizes_deduplicates_and_persists() {
+        let unique = format!(
+            "winfinder_show_hidden_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let fake_home = std::env::temp_dir().join(unique);
+        let _ = fs::remove_dir_all(&fake_home);
+        fs::create_dir_all(&fake_home).unwrap();
+
+        // Legacy config without showHiddenPaths deserializes with empty list
+        let legacy: PersistedAppState = serde_json::from_str(r#"{"activePanel":"home"}"#).unwrap();
+        assert!(legacy.show_hidden_paths.is_empty());
+
+        let store = AppStateStore::from_home(Some(fake_home.clone()));
+        #[cfg(target_os = "windows")]
+        let input = vec![
+            "  ".to_string(),
+            "virtual://recents".to_string(),
+            r"C:\Users\Alice\Projects\".to_string(),
+            r"c:\users\alice\projects".to_string(),
+            r"D:\Secrets".to_string(),
+        ];
+        #[cfg(not(target_os = "windows"))]
+        let input = vec![
+            "  ".to_string(),
+            "virtual://recents".to_string(),
+            "/home/alice/projects/".to_string(),
+            "/home/alice/projects".to_string(),
+            "/home/alice/secrets".to_string(),
+        ];
+
+        store.update_show_hidden_paths(input);
+
+        let reloaded = AppStateStore::from_home(Some(fake_home.clone()));
+        let paths = reloaded.snapshot().show_hidden_paths;
+        assert_eq!(paths.len(), 2);
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(paths[0], r"c:\users\alice\projects");
+            assert_eq!(paths[1], r"D:\Secrets");
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(paths[0], "/home/alice/projects");
+            assert_eq!(paths[1], "/home/alice/secrets");
+        }
+
+        // Cap at MAX_SHOW_HIDDEN_PATHS keeping the most recent entries
+        let overflow: Vec<String> = (0..(MAX_SHOW_HIDDEN_PATHS + 15))
+            .map(|i| format!("/folder/{}", i))
+            .collect();
+        store.update_show_hidden_paths(overflow);
+        let capped = store.snapshot().show_hidden_paths;
+        assert_eq!(capped.len(), MAX_SHOW_HIDDEN_PATHS);
+        assert_eq!(capped.first().map(String::as_str), Some("/folder/15"));
+        assert_eq!(
+            capped.last().map(String::as_str),
+            Some(format!("/folder/{}", MAX_SHOW_HIDDEN_PATHS + 14).as_str())
+        );
 
         let _ = fs::remove_dir_all(&fake_home);
     }
