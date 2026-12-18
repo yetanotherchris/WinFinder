@@ -1,7 +1,7 @@
 {
   "homepage": "https://github.com/yetanotherchris/WinFinder",
   "description": "A macOS Finder-inspired desktop file manager for Windows built with Tauri v2.",
-  "version": "1.4.4",
+  "version": "1.4.5",
   "license": "MIT",
   "shortcuts": [
     [
@@ -11,8 +11,8 @@
   ],
   "architecture": {
     "64bit": {
-      "url": "https://github.com/yetanotherchris/WinFinder/releases/download/v1.4.4/winfinder-1.4.4-windows-x64.zip",
-      "hash": "7be4b2c40f7d9a27050769dfee78226c944fb607bd9c290f5c35ac9c032b7ce1",
+      "url": "https://github.com/yetanotherchris/WinFinder/releases/download/v1.4.5/winfinder-1.4.5-windows-x64.zip",
+      "hash": "02cc2c8800dfd7f7f88cf789690925a8af3e77f3dfe8f6928a5d57eda6ebb47d",
       "bin": [
         [
           "winfinder.exe",

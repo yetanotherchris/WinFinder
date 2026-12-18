@@ -1,6 +1,6 @@
 [package]
 name = "winfinder"
-version = "1.4.4"
+version = "1.4.5"
 description = "A macOS Finder-inspired cross-platform file manager"
 authors = ["WinFinder"]
 edition = "2021"
