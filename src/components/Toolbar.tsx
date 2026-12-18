@@ -623,6 +623,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 role="menuitemcheckbox"
                 aria-checked={showHidden}
                 className="sort-menu-item"
+                disabled={!isRealDirectory}
                 onClick={() => {
                   setActionsMenuOpen(false);
                   onToggleShowHidden();

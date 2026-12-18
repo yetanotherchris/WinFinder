@@ -123,6 +123,7 @@ export interface PersistedAppState {
   activePanel: TrackedPanelId;
   panels: Partial<Record<TrackedPanelId, PanelState>>;
   customFavorites?: FavoriteFolder[];
+  showHiddenPaths?: string[];
   settings?: AppSettings;
 }
 
